@@ -1,0 +1,26 @@
+{
+  "name": "@local/dsh-task-progress",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Desktop always-on-top progress bar for DeepSeek Harness sessions",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "overlay",
+    "!overlay/.dsh-progress"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

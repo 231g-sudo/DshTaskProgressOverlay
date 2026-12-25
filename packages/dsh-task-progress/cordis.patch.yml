@@ -1,0 +1,6 @@
+- insert:
+    - id: dsh-task-progress
+      name: '@local/dsh-task-progress'
+      config:
+        # 日志默认关闭；如需本机排障，可自行添加 logFile，但不要提交生成的日志。
+        autoLaunch: true

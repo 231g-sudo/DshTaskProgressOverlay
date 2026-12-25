@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Task progress bar",
+    "description": "Shows live DeepSeek Harness session progress above any application, starting and stopping with DSH.",
+    "detail": "docs/DETAIL.md"
+  }
+}

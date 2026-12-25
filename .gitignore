@@ -1,0 +1,42 @@
+# 运行时日志、截图与窗口状态（可能含真实会话标题、ID 或本机路径）
+logs/
+output/
+.dsh-progress/
+**/.dsh-progress/
+*.log
+overlay-log-error.txt
+
+# 编译/运行时产物（可由源码重建）
+packages/dsh-task-progress/overlay/*.exe
+*.exe
+*.pdb
+build/
+dist/
+tmp/
+node_modules/
+*.pyc
+__pycache__/
+
+# 本地环境、凭据与证书（不要提交）
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.ppk
+*.crt
+*.cer
+*.csr
+*.der
+*.kdbx
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+.pypirc
+.netrc
+.npmrc
+*.zip
