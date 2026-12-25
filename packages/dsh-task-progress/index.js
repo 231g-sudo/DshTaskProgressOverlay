@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:net'
 import { spawn } from 'node:child_process'
 import { existsSync, appendFileSync, mkdirSync } from 'node:fs'
@@ -11,11 +12,15 @@ const here = dirname(fileURLToPath(import.meta.url))
 // Tools that park the turn on a human answer. Approval questions arrive as
 // their own event; these arrive as an ordinary blocking tool call.
 const QUESTION_TOOLS = new Set(['ask_user_question'])
+const makePipeName = () => `dsh-progress-${process.pid}-${randomBytes(12).toString('hex')}`
+
 const DEFAULTS = {
-  pipeName: 'dsh-progress-v1',
+  pipeName: makePipeName(),
   overlayPath: '',
   autoLaunch: true,
   logFile: '',
+  // 默认不把标题、会话 ID、完整路径或错误原文写入日志；仅显式开启时保留详细信息。
+  logSensitive: false,
   tickMs: 500,
   pushMs: 300,
   idleMs: 900000,
@@ -27,9 +32,29 @@ export function apply(ctx, config) {
 
   const log = (row) => {
     if (!cfg.logFile) return
+    let out = row
+    if (!cfg.logSensitive) {
+      // 诊断日志默认只保留事件类型、计数和状态；敏感字段必须显式 opt-in。
+      out = { ...row }
+      if ('id' in out) {
+        out.hasSessionId = Boolean(out.id)
+        delete out.id
+      }
+      if ('title' in out) {
+        out.hasTitle = typeof out.title === 'string' && out.title.length > 0
+        delete out.title
+      }
+      if (Array.isArray(out.ids)) {
+        out.idsCount = out.ids.length
+        delete out.ids
+      }
+      if ('message' in out) out.message = '[redacted]'
+      if ('exe' in out) out.exe = basename(String(out.exe))
+      if ('pipePath' in out) delete out.pipePath
+    }
     try {
       mkdirSync(dirname(cfg.logFile), { recursive: true })
-      appendFileSync(cfg.logFile, `${JSON.stringify({ t: Date.now(), ...row })}\n`)
+      appendFileSync(cfg.logFile, `${JSON.stringify({ t: Date.now(), ...out })}\n`)
     } catch {}
   }
 
@@ -262,14 +287,12 @@ export function apply(ctx, config) {
       const idle = !waiting && state.running && !state.tool && now - state.lastEventAt > cfg.idleMs
       const running = state.running && !idle
       const firstApproval = ownApproval || inherited || null
+      // 仅发送悬浮条实际消费的最小字段；内部会话 ID、step、lastEventAt 与审批理由不离开插件进程。
       list.push({
-        id: state.id,
         title: state.title,
         running,
         waiting,
         approvalTool: waiting ? String(firstApproval?.tool || (ownQuestion ? state.tool : '')) : '',
-        approvalReason: waiting ? String(firstApproval?.reason || '') : '',
-        approvalFromChild: Boolean(inherited),
         waitKind: waiting ? (firstApproval ? 'approval' : 'question') : '',
         // `done` plus `unread` is the green "finished, not looked at yet" state
         // DSH's own session list shows; a done session the user has seen falls
@@ -277,10 +300,8 @@ export function apply(ctx, config) {
         unread: state.status === 'done' && Boolean(state.unread) && !running && !waiting,
         status: waiting ? 'waiting' : (running ? 'running' : (idle ? 'idle' : (state.status || 'idle'))),
         turn: state.turn,
-        step: state.step,
         tool: running ? state.tool : '',
         startedAt: state.startedAt,
-        lastEventAt: state.lastEventAt,
         todoDone: state.todoDone,
         todoTotal: state.todoTotal,
         jobs: perSessionJobs.get(state.id) || 0,
@@ -307,11 +328,12 @@ export function apply(ctx, config) {
       if (live && typeof live.title === 'string' && live.title.trim()) return live.title.trim()
     } catch {}
     const header = session.header || {}
+    // 优先使用当前 header 标题，再退回旧缓存；这样标题服务不可用时也能感知标题更新。
     const candidates = [
-      state.title,
       header.title,
       header.meta?.title,
       header.meta?.name,
+      state.title,
     ]
     for (const value of candidates) if (typeof value === 'string' && value.trim()) return value.trim()
     const cwd = header.meta?.cwd || session.meta?.cwd
@@ -404,9 +426,9 @@ export function apply(ctx, config) {
       // outranks "running" in the overlay: a green row would hide the wait.
       case 'approval/asked':
         if (data.id) {
+          // reason 不参与展示，也不在内存或管道快照中保留。
           state.approvals.set(String(data.id), {
             tool: String(data.toolName || ''),
-            reason: String(data.reason || ''),
           })
         }
         break
