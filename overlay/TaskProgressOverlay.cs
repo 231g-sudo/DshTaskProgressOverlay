@@ -188,6 +188,12 @@ namespace DshTaskProgress
         private const double FooterHeight = 30.0;
         private const double FooterButtonRight = 6.0;
         private const double FooterButtonBottom = 3.0;
+        private const double ControlButtonSize = 24.0;
+        private const double ControlButtonGap = 4.0;
+        private const double MiniModeButtonRight = 4.0;
+        private const double FooterThemeButtonRight = FooterButtonRight + ControlButtonSize + ControlButtonGap;
+        private const double MiniThemeButtonRight = MiniModeButtonRight + ControlButtonSize + ControlButtonGap;
+        private const double MiniContentRight = MiniThemeButtonRight + ControlButtonSize + ControlButtonGap;
         private const double AnchorSlop = 48.0;
         private const double OuterHairline = 0.5;
         private const double LegacyWidth = 360.0;
@@ -199,6 +205,8 @@ namespace DshTaskProgress
         private static readonly FontFamily UiFont = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI");
         private static readonly Geometry UpChevron = Geometry.Parse("M 0,5 L 4.5,0.5 L 9,5");
         private static readonly Geometry DownChevron = Geometry.Parse("M 0,0.5 L 4.5,5 L 9,0.5");
+        private static readonly Geometry SunGeometry = CreateSunGeometry();
+        private static readonly Geometry MoonGeometry = Geometry.Parse("M 12,3 A 6,6 0 0 0 21,12 A 9,9 0 1 1 12,3 Z");
 
         private readonly string pipeName;
         private readonly string statePath;
@@ -212,8 +220,12 @@ namespace DshTaskProgress
         private MiniVisual miniView;
         private Button modeButton;
         private WpfPath modeChevron;
+        private Button themeButton;
+        private WpfPath themeGlyph;
         private bool toggleHover;
         private bool pressingToggle;
+        private bool themeHover;
+        private bool pressingTheme;
         private bool miniMode;
         private int miniIndex = -1;
         private Border baseLayer;
@@ -355,6 +367,11 @@ namespace DshTaskProgress
             PersistState();
         }
 
+        private void ToggleTheme()
+        {
+            SetThemePreference(activeDark ? "light" : "dark");
+        }
+
         private void UpdateThemeMenuChecks()
         {
             if (themeSystemItem == null) return;
@@ -371,6 +388,7 @@ namespace DshTaskProgress
             foreach (RowVisual view in rowViews.Values) view.ApplyPalette(palette);
             if (miniView != null) miniView.ApplyPalette(palette);
             UpdateModeButtonVisual();
+            UpdateThemeButtonVisual();
         }
 
         private void ApplyThemeToChrome()
@@ -536,7 +554,7 @@ namespace DshTaskProgress
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 TextAlignment = TextAlignment.Left,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(16, 0, 36, 0),
+                Margin = new Thickness(16, 0, FooterThemeButtonRight + ControlButtonSize + RowInset, 0),
                 Visibility = Visibility.Visible,
             };
             Typography.SetNumeralAlignment(pageText, FontNumeralAlignment.Tabular);
@@ -576,8 +594,8 @@ namespace DshTaskProgress
 
             modeButton = new Button
             {
-                Width = 24,
-                Height = 24,
+                Width = ControlButtonSize,
+                Height = ControlButtonSize,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(0, 0, FooterButtonRight, FooterButtonBottom),
@@ -621,12 +639,52 @@ namespace DshTaskProgress
                 pressingToggle = false;
                 UpdateToggleHover(Mouse.GetPosition(this));
             };
+            themeButton = new Button
+            {
+                Width = ControlButtonSize,
+                Height = ControlButtonSize,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, FooterThemeButtonRight, FooterButtonBottom),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(0),
+                Focusable = false,
+                IsTabStop = false,
+                Cursor = Cursors.Hand,
+                Template = buttonTemplate,
+            };
+            themeGlyph = new WpfPath
+            {
+                Data = MoonGeometry,
+                StrokeThickness = 1.5,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+            };
+            themeButton.Content = themeGlyph;
+            themeButton.Click += (s, e) =>
+            {
+                pressingTheme = false;
+                ToggleTheme();
+                UpdateThemeHover(Mouse.GetPosition(this));
+            };
+            themeButton.LostMouseCapture += (s, e) =>
+            {
+                pressingTheme = false;
+                UpdateThemeHover(Mouse.GetPosition(this));
+            };
             root.Children.Add(modeButton);
+            root.Children.Add(themeButton);
             Content = root;
 
             ApplyThemeToChrome();
             ApplyThemeToPlaceholder();
             UpdateModeButtonVisual();
+            UpdateThemeButtonVisual();
 
             // Preview handlers see the press before the button captures it. The
             // button itself owns clicks; drags may only start on the visible body.
@@ -640,14 +698,20 @@ namespace DshTaskProgress
                     pressingToggle = true;
                     return;
                 }
+                if (IsPointInTheme(p))
+                {
+                    pressingTheme = true;
+                    return;
+                }
                 downPoint = p;
                 dragging = false;
             };
             PreviewMouseMove += (s, e) =>
             {
                 Point p = e.GetPosition(this);
-                if (pressingToggle) return;
+                if (pressingToggle || pressingTheme) return;
                 UpdateToggleHover(p);
+                UpdateThemeHover(p);
                 if (clickThrough || e.LeftButton != MouseButtonState.Pressed || dragging) return;
                 if (!IsPointInVisibleBody(p)) return;
                 if (Math.Abs(p.X - downPoint.X) < 4 && Math.Abs(p.Y - downPoint.Y) < 4) return;
@@ -658,11 +722,13 @@ namespace DshTaskProgress
             };
             MouseLeave += (s, e) =>
             {
-                if (pressingToggle) return;
-                if (toggleHover)
+                if (pressingToggle || pressingTheme) return;
+                if (toggleHover || themeHover)
                 {
                     toggleHover = false;
+                    themeHover = false;
                     UpdateModeButtonVisual();
+                    UpdateThemeButtonVisual();
                 }
             };
         }
@@ -686,10 +752,19 @@ namespace DshTaskProgress
         private bool IsPointInToggle(Point p)
         {
             if (cardHeight <= 0) return false;
-            double right = CurrentWidth - (miniMode ? 4.0 : FooterButtonRight);
-            double left = right - 24.0;
-            double top = miniMode ? (cardHeight - 24.0) / 2.0 : cardHeight - FooterButtonBottom - 24.0;
-            return p.X >= left && p.X <= right && p.Y >= top && p.Y <= top + 24.0;
+            double right = CurrentWidth - (miniMode ? MiniModeButtonRight : FooterButtonRight);
+            double left = right - ControlButtonSize;
+            double top = miniMode ? (cardHeight - ControlButtonSize) / 2.0 : cardHeight - FooterButtonBottom - ControlButtonSize;
+            return p.X >= left && p.X <= right && p.Y >= top && p.Y <= top + ControlButtonSize;
+        }
+
+        private bool IsPointInTheme(Point p)
+        {
+            if (cardHeight <= 0) return false;
+            double right = CurrentWidth - (miniMode ? MiniThemeButtonRight : FooterThemeButtonRight);
+            double left = right - ControlButtonSize;
+            double top = miniMode ? (cardHeight - ControlButtonSize) / 2.0 : cardHeight - FooterButtonBottom - ControlButtonSize;
+            return p.X >= left && p.X <= right && p.Y >= top && p.Y <= top + ControlButtonSize;
         }
 
         private void UpdateToggleHover(Point p)
@@ -700,12 +775,20 @@ namespace DshTaskProgress
             UpdateModeButtonVisual();
         }
 
+        private void UpdateThemeHover(Point p)
+        {
+            bool inside = !clickThrough && IsPointInVisibleBody(p) && IsPointInTheme(p);
+            if (inside == themeHover) return;
+            themeHover = inside;
+            UpdateThemeButtonVisual();
+        }
+
         private void UpdateModeButtonVisual()
         {
             if (modeButton == null || modeChevron == null || palette == null) return;
             modeButton.VerticalAlignment = miniMode ? VerticalAlignment.Center : VerticalAlignment.Bottom;
             modeButton.Margin = miniMode
-                ? new Thickness(0, 0, 4, 0)
+                ? new Thickness(0, 0, MiniModeButtonRight, 0)
                 : new Thickness(0, 0, FooterButtonRight, FooterButtonBottom);
             modeChevron.Data = miniMode ? DownChevron : UpChevron;
             modeChevron.Stroke = Solid(toggleHover
@@ -716,6 +799,41 @@ namespace DshTaskProgress
                 : (miniMode ? Brushes.Transparent : Solid(activeDark ? C(0x10FFFFFF) : C(0x0B0F172A)));
             System.Windows.Automation.AutomationProperties.SetName(modeButton, miniMode ? "展开为完整模式" : "收起为迷你模式");
             System.Windows.Automation.AutomationProperties.SetHelpText(modeButton, miniMode ? "向下展开" : "向上收起");
+        }
+
+        private void UpdateThemeButtonVisual()
+        {
+            if (themeButton == null || themeGlyph == null || palette == null) return;
+            themeButton.VerticalAlignment = miniMode ? VerticalAlignment.Center : VerticalAlignment.Bottom;
+            themeButton.Margin = miniMode
+                ? new Thickness(0, 0, MiniThemeButtonRight, 0)
+                : new Thickness(0, 0, FooterThemeButtonRight, FooterButtonBottom);
+            themeGlyph.Data = activeDark ? SunGeometry : MoonGeometry;
+            themeGlyph.Stroke = Solid(themeHover
+                ? palette.TitlePrimary
+                : (miniMode && !activeDark ? palette.ReadMeta : palette.Meta));
+            themeButton.Background = themeHover
+                ? Solid(activeDark ? C(0x26FFFFFF) : C(0x130F172A))
+                : (miniMode ? Brushes.Transparent : Solid(activeDark ? C(0x10FFFFFF) : C(0x0B0F172A)));
+            System.Windows.Automation.AutomationProperties.SetName(themeButton, activeDark ? "切换到浅色模式" : "切换到深色模式");
+            System.Windows.Automation.AutomationProperties.SetHelpText(themeButton, "切换深色 / 浅色主题");
+        }
+
+        private static Geometry CreateSunGeometry()
+        {
+            var group = new GeometryGroup();
+            group.Children.Add(new EllipseGeometry(new Point(12, 12), 3.1, 3.1));
+            for (int i = 0; i < 8; i++)
+            {
+                double angle = Math.PI * i / 4.0;
+                double cos = Math.Cos(angle);
+                double sin = Math.Sin(angle);
+                group.Children.Add(new LineGeometry(
+                    new Point(12 + 5.7 * cos, 12 + 5.7 * sin),
+                    new Point(12 + 8.2 * cos, 12 + 8.2 * sin)));
+            }
+            group.Freeze();
+            return group;
         }
 
         private void OnLoaded(object sender, RoutedEventArgs e)
@@ -746,10 +864,14 @@ namespace DshTaskProgress
             if (clickThrough)
             {
                 pressingToggle = false;
+                pressingTheme = false;
                 toggleHover = false;
+                themeHover = false;
             }
             if (modeButton != null) modeButton.Cursor = clickThrough ? Cursors.Arrow : Cursors.Hand;
+            if (themeButton != null) themeButton.Cursor = clickThrough ? Cursors.Arrow : Cursors.Hand;
             UpdateModeButtonVisual();
+            UpdateThemeButtonVisual();
         }
 
         private void CreateTray()
@@ -946,6 +1068,7 @@ namespace DshTaskProgress
             if (miniMode) RenderMini();
             FadeIn(miniMode ? (UIElement)miniPanel : content);
             UpdateModeButtonVisual();
+            UpdateThemeButtonVisual();
             PersistState();
             Diag.Log(string.Format("mode {0} rect={1:0.##}x{2:0.##} at ({3:0.##},{4:0.##})",
                 miniMode ? "mini" : "full", newWidth, newHeight, newLeft, newTop));
@@ -1551,8 +1674,8 @@ namespace DshTaskProgress
                     Background = Brushes.Transparent,
                     BorderBrush = Brushes.Transparent,
                 };
-                // Keep the right end clear for the always-visible mode button.
-                Grid grid = new Grid { Margin = new Thickness(0, 0, 32, 0) };
+                // Keep the right end clear for the always-visible theme and mode buttons.
+                Grid grid = new Grid { Margin = new Thickness(0, 0, MiniContentRight, 0) };
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
