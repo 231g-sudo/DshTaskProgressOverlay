@@ -19,6 +19,7 @@ using System.Windows.Media.Effects;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using WinForms = System.Windows.Forms;
+using WpfPath = System.Windows.Shapes.Path;
 
 namespace DshTaskProgress
 {
@@ -118,10 +119,6 @@ namespace DshTaskProgress
 
     internal sealed class ThemePalette
     {
-        public Color Shadow;
-        public double ShadowOpacity;
-        public double ShadowBlur;
-        public double ShadowDepth;
         public double MarkerGlowOpacity;
 
         public Color BaseTop;
@@ -183,7 +180,11 @@ namespace DshTaskProgress
         private const int CarouselMs = 4000;
         private const int PageSize = 5;
         private const double CardWidth = 384.0;
-        private const double ShadowPad = 26.0;
+        private const double MiniWidth = 300.0;
+        private const double MiniHeight = 44.0;
+        private const double FullRadius = 18.0;
+        private const double MiniRadius = 22.0;
+        private const double ControlRailWidth = 24.0;
         private const double AnchorSlop = 48.0;
         private const double LegacyWidth = 360.0;
         private const double RowCardHeight = 36.0;
@@ -192,6 +193,8 @@ namespace DshTaskProgress
         private static readonly TimeSpan ProgressDuration = TimeSpan.FromMilliseconds(180);
         private static readonly TimeSpan PageFadeDuration = TimeSpan.FromMilliseconds(150);
         private static readonly FontFamily UiFont = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI");
+        private static readonly Geometry UpChevron = Geometry.Parse("M 0,5 L 4.5,0.5 L 9,5");
+        private static readonly Geometry DownChevron = Geometry.Parse("M 0,0.5 L 4.5,5 L 9,0.5");
 
         private readonly string pipeName;
         private readonly string statePath;
@@ -201,6 +204,14 @@ namespace DshTaskProgress
         private Grid root;
         private Grid chrome;
         private Grid content;
+        private Grid miniPanel;
+        private MiniVisual miniView;
+        private Button modeButton;
+        private WpfPath modeChevron;
+        private bool toggleHover;
+        private bool pressingToggle;
+        private bool miniMode;
+        private int miniIndex = -1;
         private Border baseLayer;
         private Border sheenLayer;
         private Border rimLayer;
@@ -228,6 +239,8 @@ namespace DshTaskProgress
         private double savedTop;
         private bool anchorBottom;
         private double anchoredBottomEdge;
+        private double anchorCenterX;
+        private double anchorCenterY;
         private double cardHeight;
         private bool exiting;
 
@@ -254,7 +267,7 @@ namespace DshTaskProgress
             ShowInTaskbar = false;
             ShowActivated = false;
             ResizeMode = ResizeMode.NoResize;
-            Width = CardWidth + ShadowPad * 2.0;
+            Width = CardWidth;
             Height = 100.0;
 
             // Theme preference and position live in the same small JSON state file.
@@ -352,6 +365,8 @@ namespace DshTaskProgress
             ApplyThemeToChrome();
             ApplyThemeToPlaceholder();
             foreach (RowVisual view in rowViews.Values) view.ApplyPalette(palette);
+            if (miniView != null) miniView.ApplyPalette(palette);
+            UpdateModeButtonVisual();
         }
 
         private void ApplyThemeToChrome()
@@ -360,15 +375,6 @@ namespace DshTaskProgress
             baseLayer.Background = BuildBaseBrush(palette);
             sheenLayer.Background = BuildSheenBrush(palette);
             rimLayer.BorderBrush = BuildRimBrush(palette);
-            DropShadowEffect shadow = chrome.Effect as DropShadowEffect;
-            if (shadow != null)
-            {
-                shadow.Color = palette.Shadow;
-                shadow.BlurRadius = palette.ShadowBlur;
-                shadow.ShadowDepth = palette.ShadowDepth;
-                shadow.Direction = 270;
-                shadow.Opacity = palette.ShadowOpacity;
-            }
             pageText.Foreground = Solid(palette.PageText);
         }
 
@@ -383,10 +389,6 @@ namespace DshTaskProgress
         private static ThemePalette BuildDarkPalette()
         {
             ThemePalette p = new ThemePalette();
-            p.Shadow = C(0xFF020617);
-            p.ShadowOpacity = 0.55;
-            p.ShadowBlur = 32;
-            p.ShadowDepth = 10;
             p.MarkerGlowOpacity = 0.58;
 
             p.BaseTop = C(0xF017253C);
@@ -432,10 +434,6 @@ namespace DshTaskProgress
         private static ThemePalette BuildLightPalette()
         {
             ThemePalette p = new ThemePalette();
-            p.Shadow = C(0xFF334155);
-            p.ShadowOpacity = 0.24;
-            p.ShadowBlur = 32;
-            p.ShadowDepth = 10;
             p.MarkerGlowOpacity = 0.28;
 
             p.BaseTop = C(0xF7FAFCFF);
@@ -482,10 +480,11 @@ namespace DshTaskProgress
 
         private void BuildUi()
         {
+            // Deliberately no transparent background on root: only painted pixels inside
+            // the rounded chrome may receive mouse input. The outer bounds equal the body.
             root = new Grid
             {
-                Width = CardWidth + ShadowPad * 2.0,
-                Background = Brushes.Transparent,
+                Width = CardWidth,
             };
             TextOptions.SetTextFormattingMode(root, TextFormattingMode.Ideal);
             TextOptions.SetTextRenderingMode(root, TextRenderingMode.Grayscale);
@@ -497,23 +496,16 @@ namespace DshTaskProgress
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            baseLayer = new Border { CornerRadius = new CornerRadius(18) };
-            sheenLayer = new Border { CornerRadius = new CornerRadius(18) };
+            baseLayer = new Border { CornerRadius = new CornerRadius(FullRadius) };
+            sheenLayer = new Border { CornerRadius = new CornerRadius(FullRadius) };
             rimLayer = new Border
             {
-                CornerRadius = new CornerRadius(18),
+                CornerRadius = new CornerRadius(FullRadius),
                 BorderThickness = new Thickness(1),
             };
             chrome.Children.Add(baseLayer);
             chrome.Children.Add(sheenLayer);
             chrome.Children.Add(rimLayer);
-            chrome.Effect = new DropShadowEffect
-            {
-                BlurRadius = 32,
-                ShadowDepth = 10,
-                Direction = 270,
-                RenderingBias = RenderingBias.Quality,
-            };
             root.Children.Add(chrome);
 
             content = new Grid
@@ -521,11 +513,12 @@ namespace DshTaskProgress
                 Width = CardWidth,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
+                Visibility = miniMode ? Visibility.Collapsed : Visibility.Visible,
             };
             content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            rowHost = new StackPanel { Margin = new Thickness(4, 5, 4, 0) };
+            rowHost = new StackPanel { Margin = new Thickness(4, 5, 4 + ControlRailWidth, 0) };
             Grid.SetRow(rowHost, 0);
             content.Children.Add(rowHost);
 
@@ -536,7 +529,7 @@ namespace DshTaskProgress
                 FontWeight = FontWeights.Normal,
                 HorizontalAlignment = HorizontalAlignment.Right,
                 TextAlignment = TextAlignment.Right,
-                Margin = new Thickness(0, 2, 16, 6),
+                Margin = new Thickness(0, 2, 4 + ControlRailWidth, 6),
                 Visibility = Visibility.Collapsed,
             };
             Typography.SetNumeralAlignment(pageText, FontNumeralAlignment.Tabular);
@@ -561,27 +554,155 @@ namespace DshTaskProgress
             placeholderCard.Child = placeholderText;
 
             root.Children.Add(content);
+
+            miniPanel = new Grid
+            {
+                Width = MiniWidth,
+                Height = MiniHeight,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Visibility = miniMode ? Visibility.Visible : Visibility.Collapsed,
+            };
+            miniView = new MiniVisual();
+            miniPanel.Children.Add(miniView.Card);
+            root.Children.Add(miniPanel);
+
+            modeButton = new Button
+            {
+                Width = 24,
+                Height = 24,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 4, 0),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(0),
+                Focusable = false,
+                IsTabStop = false,
+                Cursor = Cursors.Hand,
+            };
+            ControlTemplate buttonTemplate = new ControlTemplate(typeof(Button));
+            FrameworkElementFactory chromeFactory = new FrameworkElementFactory(typeof(Border));
+            chromeFactory.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Button.BackgroundProperty));
+            chromeFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(12));
+            FrameworkElementFactory contentFactory = new FrameworkElementFactory(typeof(ContentPresenter));
+            contentFactory.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            contentFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            chromeFactory.AppendChild(contentFactory);
+            buttonTemplate.VisualTree = chromeFactory;
+            modeButton.Template = buttonTemplate;
+            modeChevron = new WpfPath
+            {
+                Data = miniMode ? DownChevron : UpChevron,
+                StrokeThickness = 1.6,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+            };
+            modeButton.Content = modeChevron;
+            modeButton.Click += (s, e) =>
+            {
+                pressingToggle = false;
+                ToggleDisplayMode();
+                UpdateToggleHover(Mouse.GetPosition(this));
+            };
+            modeButton.LostMouseCapture += (s, e) =>
+            {
+                pressingToggle = false;
+                UpdateToggleHover(Mouse.GetPosition(this));
+            };
+            root.Children.Add(modeButton);
             Content = root;
 
             ApplyThemeToChrome();
             ApplyThemeToPlaceholder();
+            UpdateModeButtonVisual();
 
-            MouseLeftButtonDown += (s, e) =>
+            // Preview handlers see the press before the button captures it. The
+            // button itself owns clicks; drags may only start on the visible body.
+            PreviewMouseLeftButtonDown += (s, e) =>
             {
                 if (clickThrough) return;
-                downPoint = e.GetPosition(this);
+                Point p = e.GetPosition(this);
+                if (!IsPointInVisibleBody(p)) return;
+                if (IsPointInToggle(p))
+                {
+                    pressingToggle = true;
+                    return;
+                }
+                downPoint = p;
                 dragging = false;
             };
-            MouseMove += (s, e) =>
+            PreviewMouseMove += (s, e) =>
             {
-                if (clickThrough || e.LeftButton != MouseButtonState.Pressed || dragging) return;
                 Point p = e.GetPosition(this);
+                if (pressingToggle) return;
+                UpdateToggleHover(p);
+                if (clickThrough || e.LeftButton != MouseButtonState.Pressed || dragging) return;
+                if (!IsPointInVisibleBody(p)) return;
                 if (Math.Abs(p.X - downPoint.X) < 4 && Math.Abs(p.Y - downPoint.Y) < 4) return;
                 dragging = true;
                 try { DragMove(); } catch { }
                 dragging = false;
                 UpdateAnchorAfterDrag();
             };
+            MouseLeave += (s, e) =>
+            {
+                if (pressingToggle) return;
+                if (toggleHover)
+                {
+                    toggleHover = false;
+                    UpdateModeButtonVisual();
+                }
+            };
+        }
+
+        private bool IsPointInVisibleBody(Point p)
+        {
+            double width = CurrentWidth;
+            double height = cardHeight;
+            if (height <= 0) return false;
+            if (p.X < 0 || p.Y < 0 || p.X > width || p.Y > height) return false;
+            double radius = CurrentRadius;
+            double dx = 0;
+            if (p.X < radius) dx = radius - p.X;
+            else if (p.X > width - radius) dx = p.X - (width - radius);
+            double dy = 0;
+            if (p.Y < radius) dy = radius - p.Y;
+            else if (p.Y > height - radius) dy = p.Y - (height - radius);
+            return dx * dx + dy * dy <= radius * radius + 0.001;
+        }
+
+        private bool IsPointInToggle(Point p)
+        {
+            if (cardHeight <= 0) return false;
+            double right = CurrentWidth - 4.0;
+            double left = right - 24.0;
+            double top = (cardHeight - 24.0) / 2.0;
+            return p.X >= left && p.X <= right && p.Y >= top && p.Y <= top + 24.0;
+        }
+
+        private void UpdateToggleHover(Point p)
+        {
+            bool inside = !clickThrough && IsPointInVisibleBody(p) && IsPointInToggle(p);
+            if (inside == toggleHover) return;
+            toggleHover = inside;
+            UpdateModeButtonVisual();
+        }
+
+        private void UpdateModeButtonVisual()
+        {
+            if (modeButton == null || modeChevron == null || palette == null) return;
+            modeChevron.Data = miniMode ? DownChevron : UpChevron;
+            modeChevron.Stroke = Solid(toggleHover ? palette.TitlePrimary : (activeDark ? palette.Meta : palette.ReadMeta));
+            modeButton.Background = toggleHover
+                ? Solid(activeDark ? C(0x26FFFFFF) : C(0x130F172A))
+                : Brushes.Transparent;
+            System.Windows.Automation.AutomationProperties.SetName(modeButton, miniMode ? "展开为完整模式" : "收起为迷你模式");
+            System.Windows.Automation.AutomationProperties.SetHelpText(modeButton, miniMode ? "向下展开" : "向上收起");
         }
 
         private void OnLoaded(object sender, RoutedEventArgs e)
@@ -609,6 +730,13 @@ namespace DshTaskProgress
                 style &= ~WS_EX_TRANSPARENT;
             SetWindowLong(handle, GWL_EXSTYLE, style);
             SetWindowPos(handle, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010);
+            if (clickThrough)
+            {
+                pressingToggle = false;
+                toggleHover = false;
+            }
+            if (modeButton != null) modeButton.Cursor = clickThrough ? Cursors.Arrow : Cursors.Hand;
+            UpdateModeButtonVisual();
         }
 
         private void CreateTray()
@@ -703,37 +831,146 @@ namespace DshTaskProgress
             return measured > 0 ? measured : RowCardHeight + 7.0;
         }
 
+        private double CurrentWidth
+        {
+            get { return miniMode ? MiniWidth : CardWidth; }
+        }
+
+        private double CurrentRadius
+        {
+            get { return miniMode ? MiniRadius : FullRadius; }
+        }
+
+        private void ApplyChromeShape()
+        {
+            if (chrome == null) return;
+            CornerRadius corners = new CornerRadius(CurrentRadius);
+            baseLayer.CornerRadius = corners;
+            sheenLayer.CornerRadius = corners;
+            rimLayer.CornerRadius = corners;
+        }
+
+        private void UpdateModeVisibility()
+        {
+            if (content == null || miniPanel == null) return;
+            content.Visibility = miniMode ? Visibility.Collapsed : Visibility.Visible;
+            miniPanel.Visibility = miniMode ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        private static void FadeIn(UIElement element)
+        {
+            if (element == null) return;
+            element.BeginAnimation(UIElement.OpacityProperty, null);
+            element.Opacity = 1.0;
+            DoubleAnimation fade = new DoubleAnimation(0.0, 1.0, PageFadeDuration);
+            fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+            fade.FillBehavior = FillBehavior.HoldEnd;
+            element.BeginAnimation(UIElement.OpacityProperty, fade);
+        }
+
+        private void ToggleDisplayMode()
+        {
+            if (exiting) return;
+            double oldLeft = Left;
+            double oldTop = Top;
+            double oldWidth = CurrentWidth;
+            double oldHeight = cardHeight;
+            miniMode = !miniMode;
+            toggleHover = false;
+            UpdateModeVisibility();
+            EnsureSystemThemeFresh();
+
+            if (!miniMode)
+            {
+                // Expanding lands on the page that owns the session currently shown
+                // by the mini summary, then restarts the normal 4-second carousel.
+                var rows = Rows(snapshot, "sessions");
+                if (rows.Count > 0)
+                {
+                    int pages = (rows.Count + PageSize - 1) / PageSize;
+                    int perPage = (rows.Count + pages - 1) / pages;
+                    if (perPage < 1) perPage = 1;
+                    if (perPage > PageSize) perPage = PageSize;
+                    int summaryRow = miniIndex >= 0 && miniIndex < rows.Count ? miniIndex : 0;
+                    carouselPage = summaryRow / perPage;
+                    if (carouselPage >= pages) carouselPage = pages - 1;
+                }
+                else
+                {
+                    carouselPage = 0;
+                }
+                carouselAt = DateTime.UtcNow;
+                // Populate the retained full rows before measuring: after starting
+                // directly in mini mode the hidden panel has not been laid out yet.
+                RenderFull(false);
+            }
+
+            double newWidth = CurrentWidth;
+            double newHeight = miniMode ? MiniHeight : MeasureContentHeight();
+            Rect area = SystemParameters.WorkArea;
+            bool nearRight = (area.Right - (oldLeft + oldWidth)) <= AnchorSlop;
+            bool nearBottom = (area.Bottom - (oldTop + oldHeight)) <= AnchorSlop;
+            // Keep the continuous centre anchor so WPF's whole-pixel window
+            // placement cannot accumulate a 1px drift when toggling back and forth.
+            double newLeft = nearRight
+                ? oldLeft + oldWidth - newWidth
+                : anchorCenterX - newWidth / 2.0;
+            double newTop = nearBottom
+                ? oldTop + oldHeight - newHeight
+                : anchorCenterY - newHeight / 2.0;
+            double maxLeft = Math.Max(area.Left, area.Right - newWidth);
+            double maxTop = Math.Max(area.Top, area.Bottom - newHeight);
+            newLeft = Clamp(newLeft, area.Left, maxLeft);
+            newTop = Clamp(newTop, area.Top, maxTop);
+            anchorBottom = nearBottom || (maxTop > area.Top && newTop >= maxTop - 0.5);
+            anchoredBottomEdge = newTop + newHeight;
+            anchorCenterX = newLeft + newWidth / 2.0;
+            anchorCenterY = newTop + newHeight / 2.0;
+            legacyNeedsMigration = false;
+            positionReady = true;
+
+            ApplyGeometry(newLeft, newTop, newHeight);
+            if (miniMode) RenderMini();
+            FadeIn(miniMode ? (UIElement)miniPanel : content);
+            UpdateModeButtonVisual();
+            PersistState();
+            Diag.Log(string.Format("mode {0} rect={1:0.##}x{2:0.##} at ({3:0.##},{4:0.##})",
+                miniMode ? "mini" : "full", newWidth, newHeight, newLeft, newTop));
+        }
+
         private void ApplyGeometry(double newLeft, double newTop, double newCardHeight)
         {
             cardHeight = newCardHeight;
-            double outerWidth = CardWidth + ShadowPad * 2.0;
-            double outerHeight = newCardHeight + ShadowPad * 2.0;
-            Width = outerWidth;
-            Height = outerHeight;
-            root.Width = outerWidth;
-            root.Height = outerHeight;
-            chrome.Width = CardWidth;
+            double width = CurrentWidth;
+            Width = width;
+            Height = newCardHeight;
+            root.Width = width;
+            root.Height = newCardHeight;
+            chrome.Width = width;
             chrome.Height = newCardHeight;
             content.Width = CardWidth;
-            content.Height = newCardHeight;
-            Left = newLeft - ShadowPad;
-            Top = newTop - ShadowPad;
+            if (!miniMode) content.Height = newCardHeight;
+            miniPanel.Width = MiniWidth;
+            miniPanel.Height = MiniHeight;
+            Left = newLeft;
+            Top = newTop;
+            ApplyChromeShape();
         }
 
         private void ApplyLayout(int visibleRows, bool hasPage)
         {
-            double newCardHeight = MeasureContentHeight();
+            double newCardHeight = miniMode ? MiniHeight : MeasureContentHeight();
+            double width = CurrentWidth;
             Rect area = SystemParameters.WorkArea;
-            double maxLeft = Math.Max(area.Left, area.Right - CardWidth);
+            double maxLeft = Math.Max(area.Left, area.Right - width);
             double maxTop = Math.Max(area.Top, area.Bottom - newCardHeight);
             double newLeft;
             double newTop;
 
             if (legacyNeedsMigration && snapshot != null)
             {
-                // Version 1 had no shadow padding and a 360px card. Keep a card
-                // that lived near the right/bottom edge pinned there; otherwise
-                // keep its top-left. Either way, nudge the full card into work.
+                // Version 1 had a 360px card. Keep a card that lived near the
+                // right/bottom edge pinned there; otherwise keep its top-left.
                 double oldRight = savedLeft + LegacyWidth;
                 double oldBottom = savedTop + LegacyHeight(visibleRows, hasPage);
                 double gapRight = area.Right - oldRight;
@@ -746,6 +983,8 @@ namespace DshTaskProgress
                 newTop = Clamp(newTop, area.Top, maxTop);
                 anchorBottom = nearBottom || (maxTop > area.Top && newTop >= maxTop - 0.5);
                 anchoredBottomEdge = newTop + newCardHeight;
+                anchorCenterX = newLeft + width / 2.0;
+                anchorCenterY = newTop + newCardHeight / 2.0;
                 positionReady = true;
                 legacyNeedsMigration = false;
                 Diag.Log(string.Format("migrated v1 layout: old=({0:0.##},{1:0.##}) new=({2:0.##},{3:0.##}) card={4:0.##}x{5:0.##} anchorBottom={6}",
@@ -773,23 +1012,30 @@ namespace DshTaskProgress
                 }
                 else
                 {
-                    newLeft = Clamp(area.Left + (area.Width - CardWidth) / 2.0, area.Left, maxLeft);
+                    newLeft = Clamp(area.Left + (area.Width - width) / 2.0, area.Left, maxLeft);
                     newTop = Clamp(area.Top + 24.0, area.Top, maxTop);
                     anchorBottom = false;
                     anchoredBottomEdge = newTop + newCardHeight;
                     positionReady = true;
                 }
+                anchorCenterX = newLeft + width / 2.0;
+                anchorCenterY = newTop + newCardHeight / 2.0;
             }
             else
             {
-                double currentLeft = Left + ShadowPad;
-                double currentTop = Top + ShadowPad;
+                double currentLeft = Left;
+                double currentTop = Top;
                 bool sizeChanged = Math.Abs(newCardHeight - cardHeight) > 0.01;
                 newLeft = currentLeft;
                 newTop = (sizeChanged && anchorBottom) ? anchoredBottomEdge - newCardHeight : currentTop;
                 newLeft = Clamp(newLeft, area.Left, maxLeft);
                 newTop = Clamp(newTop, area.Top, maxTop);
                 anchoredBottomEdge = newTop + newCardHeight;
+                if (sizeChanged)
+                {
+                    anchorCenterX = newLeft + width / 2.0;
+                    anchorCenterY = newTop + newCardHeight / 2.0;
+                }
             }
 
             ApplyGeometry(newLeft, newTop, newCardHeight);
@@ -798,12 +1044,12 @@ namespace DshTaskProgress
         private void UpdateAnchorAfterDrag()
         {
             Rect area = SystemParameters.WorkArea;
-            double currentLeft = Left + ShadowPad;
-            double currentTop = Top + ShadowPad;
+            double currentLeft = Left;
+            double currentTop = Top;
             double bottom = currentTop + cardHeight;
             double gap = area.Bottom - bottom;
             anchorBottom = gap >= -AnchorSlop && gap <= AnchorSlop;
-            double maxLeft = Math.Max(area.Left, area.Right - CardWidth);
+            double maxLeft = Math.Max(area.Left, area.Right - CurrentWidth);
             double maxTop = Math.Max(area.Top, area.Bottom - cardHeight);
             double newLeft = Clamp(currentLeft, area.Left, maxLeft);
             double newTop = Clamp(currentTop, area.Top, maxTop);
@@ -813,19 +1059,23 @@ namespace DshTaskProgress
                 newTop = Clamp(anchoredBottomEdge - cardHeight, area.Top, maxTop);
             }
             anchoredBottomEdge = newTop + cardHeight;
-            Left = newLeft - ShadowPad;
-            Top = newTop - ShadowPad;
+            anchorCenterX = newLeft + CurrentWidth / 2.0;
+            anchorCenterY = newTop + cardHeight / 2.0;
+            Left = newLeft;
+            Top = newTop;
         }
 
         private void ResetPosition()
         {
             Rect area = SystemParameters.WorkArea;
-            double maxLeft = Math.Max(area.Left, area.Right - CardWidth);
+            double maxLeft = Math.Max(area.Left, area.Right - CurrentWidth);
             double maxTop = Math.Max(area.Top, area.Bottom - cardHeight);
-            double newLeft = Clamp(area.Left + (area.Width - CardWidth) / 2.0, area.Left, maxLeft);
+            double newLeft = Clamp(area.Left + (area.Width - CurrentWidth) / 2.0, area.Left, maxLeft);
             double newTop = Clamp(area.Top + 24.0, area.Top, maxTop);
             anchorBottom = false;
             anchoredBottomEdge = newTop + cardHeight;
+            anchorCenterX = newLeft + CurrentWidth / 2.0;
+            anchorCenterY = newTop + cardHeight / 2.0;
             legacyNeedsMigration = false;
             positionReady = true;
             ApplyGeometry(newLeft, newTop, cardHeight);
@@ -973,7 +1223,53 @@ namespace DshTaskProgress
         {
             if (exiting) return;
             EnsureSystemThemeFresh();
+            if (miniMode)
+            {
+                RenderMini();
+                return;
+            }
+            RenderFull(true);
+        }
 
+        private void RenderMini()
+        {
+            var rows = Rows(snapshot, "sessions");
+            if (rows.Count == 0)
+            {
+                miniIndex = -1;
+                RowStateKind placeholderKind = RowStateKind.ReadDone;
+                if (!miniView.HasStyle || miniView.Kind != placeholderKind || !ReferenceEquals(miniView.CurrentPalette, palette))
+                    miniView.SetStyle(palette, placeholderKind);
+                miniView.UpdateContent(snapshot == null ? "未连接" : "等待会话", "", 0);
+                ApplyLayout(1, false);
+                return;
+            }
+
+            int best = 0;
+            RowStateKind bestKind = KindOf(rows[0]);
+            int bestPriority = PriorityOf(bestKind);
+            for (int i = 1; i < rows.Count; i++)
+            {
+                RowStateKind kind = KindOf(rows[i]);
+                int priority = PriorityOf(kind);
+                if (priority < bestPriority)
+                {
+                    best = i;
+                    bestKind = kind;
+                    bestPriority = priority;
+                }
+            }
+            miniIndex = best;
+            if (!miniView.HasStyle || miniView.Kind != bestKind || !ReferenceEquals(miniView.CurrentPalette, palette))
+                miniView.SetStyle(palette, bestKind);
+            string title = Str(rows[best], "title");
+            if (string.IsNullOrEmpty(title)) title = "未命名会话";
+            miniView.UpdateContent(title, MiniStatusText(rows[best], bestKind), rows.Count - 1);
+            ApplyLayout(1, false);
+        }
+
+        private void RenderFull(bool applyLayout)
+        {
             var rows = Rows(snapshot, "sessions");
             if (rows.Count == 0)
             {
@@ -987,7 +1283,7 @@ namespace DshTaskProgress
                 lastShownPage = -1;
                 rowHost.BeginAnimation(UIElement.OpacityProperty, null);
                 rowHost.Opacity = 1.0;
-                ApplyLayout(1, false);
+                if (applyLayout) ApplyLayout(1, false);
                 return;
             }
 
@@ -1095,7 +1391,7 @@ namespace DshTaskProgress
             pageText.Text = pages > 1
                 ? string.Format("{0} / {1}  ·  {2} 个会话", carouselPage + 1, pages, rows.Count)
                 : "";
-            ApplyLayout(perPage, pages > 1);
+            if (applyLayout) ApplyLayout(perPage, pages > 1);
         }
 
         private void UpdateRow(RowVisual view, Dictionary<string, object> row, long now, ThemePalette p, bool animate)
@@ -1157,6 +1453,53 @@ namespace DshTaskProgress
             view.UpdateProgress(Num(row, "todoDone"), Num(row, "todoTotal"), animate);
         }
 
+        private static RowStateKind KindOf(Dictionary<string, object> row)
+        {
+            bool isRunning = Flag(row, "running");
+            string status = Str(row, "status");
+            bool isWaiting = status == "waiting" || Flag(row, "waiting");
+            bool isError = status == "error";
+            bool isDone = !isRunning && !isWaiting && !isError && status == "done" && Flag(row, "unread");
+            return isWaiting
+                ? RowStateKind.Waiting
+                : (isError
+                    ? RowStateKind.Error
+                    : (isRunning
+                        ? RowStateKind.Running
+                        : (isDone ? RowStateKind.UnreadDone : RowStateKind.ReadDone)));
+        }
+
+        private static int PriorityOf(RowStateKind kind)
+        {
+            switch (kind)
+            {
+                case RowStateKind.Waiting: return 0;
+                case RowStateKind.Error: return 1;
+                case RowStateKind.Running: return 2;
+                case RowStateKind.UnreadDone: return 3;
+                default: return 4;
+            }
+        }
+
+        private static string MiniStatusText(Dictionary<string, object> row, RowStateKind kind)
+        {
+            if (kind == RowStateKind.Waiting)
+            {
+                string approvalTool = Str(row, "approvalTool");
+                string waitKind = Str(row, "waitKind");
+                string waitLabel = waitKind == "question" ? "等待回答" : "等待审批";
+                return string.IsNullOrEmpty(approvalTool) ? waitLabel : waitLabel + " " + approvalTool;
+            }
+            if (kind == RowStateKind.Running)
+            {
+                string tool = Str(row, "tool");
+                return string.IsNullOrEmpty(tool) ? "执行中" : "执行 " + tool;
+            }
+            if (kind == RowStateKind.Error) return "失败";
+            if (kind == RowStateKind.UnreadDone) return "已完成";
+            return Str(row, "status") == "done" ? "已完成" : "空闲";
+        }
+
         private static long NowMs()
         {
             return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
@@ -1169,6 +1512,126 @@ namespace DshTaskProgress
             if (span.TotalHours >= 1) return string.Format("{0}h{1:00}m", (int)span.TotalHours, span.Minutes);
             if (span.TotalMinutes >= 1) return string.Format("{0}m{1:00}s", (int)span.TotalMinutes, span.Seconds);
             return string.Format("{0}s", span.Seconds);
+        }
+
+        // ---------- compact summary ----------
+
+        private sealed class MiniVisual
+        {
+            public readonly Border Card;
+            public RowStateKind Kind;
+            public ThemePalette CurrentPalette;
+            public bool HasStyle;
+            private readonly Border marker;
+            private readonly TextBlock title;
+            private readonly TextBlock meta;
+            private readonly TextBlock plus;
+
+            public MiniVisual()
+            {
+                Card = new Border
+                {
+                    Width = MiniWidth,
+                    Height = MiniHeight,
+                    CornerRadius = new CornerRadius(MiniRadius),
+                    BorderThickness = new Thickness(1),
+                    Background = Brushes.Transparent,
+                    BorderBrush = Brushes.Transparent,
+                };
+                // Keep the right end clear for the always-visible mode button.
+                Grid grid = new Grid { Margin = new Thickness(0, 0, 32, 0) };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                marker = new Border
+                {
+                    Width = 3.5,
+                    Height = 20,
+                    CornerRadius = new CornerRadius(2),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(13, 0, 9, 0),
+                };
+                DropShadowEffect glow = new DropShadowEffect
+                {
+                    BlurRadius = 8,
+                    ShadowDepth = 0,
+                    Direction = 0,
+                    RenderingBias = RenderingBias.Quality,
+                };
+                marker.Effect = glow;
+                Grid.SetColumn(marker, 0);
+                grid.Children.Add(marker);
+
+                StackPanel text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                title = new TextBlock
+                {
+                    FontFamily = UiFont,
+                    FontSize = 12.5,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                };
+                meta = new TextBlock
+                {
+                    FontFamily = UiFont,
+                    FontSize = 10,
+                    FontWeight = FontWeights.Normal,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Margin = new Thickness(0, 1, 0, 0),
+                };
+                text.Children.Add(title);
+                text.Children.Add(meta);
+                Grid.SetColumn(text, 1);
+                grid.Children.Add(text);
+
+                plus = new TextBlock
+                {
+                    FontFamily = UiFont,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    Margin = new Thickness(6, 0, 0, 0),
+                };
+                Typography.SetNumeralAlignment(plus, FontNumeralAlignment.Tabular);
+                Grid.SetColumn(plus, 2);
+                grid.Children.Add(plus);
+                Card.Child = grid;
+            }
+
+            public void ApplyPalette(ThemePalette p)
+            {
+                if (!HasStyle) return;
+                SetStyle(p, Kind);
+            }
+
+            public void SetStyle(ThemePalette p, RowStateKind kind)
+            {
+                Kind = kind;
+                CurrentPalette = p;
+                HasStyle = true;
+                Color accent = AccentFor(p, kind);
+                Card.Background = Solid(RowBackgroundFor(p, kind));
+                Card.BorderBrush = Solid(RowBorderFor(p, kind));
+                marker.Background = BuildMarkerBrush(accent);
+                DropShadowEffect glow = marker.Effect as DropShadowEffect;
+                if (glow != null)
+                {
+                    glow.Color = accent;
+                    glow.Opacity = p.MarkerGlowOpacity;
+                }
+                title.Foreground = Solid(TitleFor(p, kind));
+                title.FontWeight = kind == RowStateKind.ReadDone ? FontWeights.Normal : FontWeights.SemiBold;
+                meta.Foreground = Solid(kind == RowStateKind.ReadDone ? p.ReadMeta : p.Meta);
+                plus.Foreground = Solid(kind == RowStateKind.ReadDone ? p.ReadMeta : p.Fraction);
+            }
+
+            public void UpdateContent(string titleText, string metaText, int otherCount)
+            {
+                title.Text = titleText;
+                meta.Text = metaText;
+                meta.Visibility = string.IsNullOrEmpty(metaText) ? Visibility.Collapsed : Visibility.Visible;
+                plus.Text = otherCount > 0 ? string.Format(CultureInfo.InvariantCulture, "+{0}", otherCount) : "";
+            }
         }
 
         // ---------- retained row ----------
@@ -1385,6 +1848,7 @@ namespace DshTaskProgress
 
                 long version = 1;
                 if (state.TryGetValue("version", out value) && value != null) long.TryParse(Convert.ToString(value), out version);
+                if (version >= 2 && Str(state, "displayMode") == "mini") miniMode = true;
                 if (state.TryGetValue("left", out value) && value != null && state.TryGetValue("top", out value) && value != null)
                 {
                     double left;
@@ -1420,17 +1884,18 @@ namespace DshTaskProgress
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(statePath));
-                double visualLeft = Left + ShadowPad;
-                double visualTop = Top + ShadowPad;
+                double visibleLeft = Left;
+                double visibleTop = Top;
                 var state = new Dictionary<string, object>
                 {
                     { "version", 2 },
-                    { "left", visualLeft },
-                    { "top", visualTop },
-                    { "bottom", visualTop + cardHeight },
+                    { "left", visibleLeft },
+                    { "top", visibleTop },
+                    { "bottom", visibleTop + cardHeight },
                     { "anchorBottom", anchorBottom },
                     { "clickThrough", clickThrough },
                     { "theme", themePreference },
+                    { "displayMode", miniMode ? "mini" : "full" },
                 };
                 var serializer = new JavaScriptSerializer();
                 File.WriteAllText(statePath, serializer.Serialize(state));
