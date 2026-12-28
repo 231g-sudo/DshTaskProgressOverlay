@@ -1,0 +1,62 @@
+name: Bug 报告
+description: 报告可以复现的问题（请先移除真实会话数据）
+title: "[Bug]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请移除真实会话标题、会话 ID、用户名、本机路径和令牌。
+        安全漏洞请阅读 [SECURITY.md](https://github.com/231g-sudo/DshTaskProgressOverlay/blob/main/SECURITY.md)，不要在公开 Issue 中披露。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 简要描述现象和期望结果。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开 ...
+        2. 执行 ...
+        3. 看到 ...
+    validations:
+      required: true
+  - type: input
+    id: dsh-version
+    attributes:
+      label: DSH 版本
+      placeholder: 例如 0.x.y
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows 版本
+      placeholder: 例如 Windows 11 24H2
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影响范围
+      options:
+        - DSH 插件
+        - 悬浮条界面
+        - 构建脚本
+        - 文档
+        - 不确定
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostic
+    attributes:
+      label: 已脱敏的诊断信息
+      description: 仅粘贴去掉标题、ID、路径和令牌后的最小内容；不要直接附原始日志。
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 确认
+      options:
+        - label: 我已移除真实会话数据、个人路径和令牌。
+          required: true
+        - label: 这不是安全漏洞；安全漏洞会按 SECURITY.md 私密报告。
+          required: true

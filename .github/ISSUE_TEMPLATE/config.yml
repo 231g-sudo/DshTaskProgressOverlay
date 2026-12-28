@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全漏洞：请先阅读 SECURITY.md
+    url: https://github.com/231g-sudo/DshTaskProgressOverlay/blob/main/SECURITY.md
+    about: 不要在公开 Issue 中披露未修复漏洞的细节；请按安全策略联系仓库所有者。

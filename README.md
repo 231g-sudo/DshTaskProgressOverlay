@@ -1,5 +1,7 @@
 # DSH 全局任务进度悬浮条
 
+[![CI](https://github.com/231g-sudo/DshTaskProgressOverlay/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/231g-sudo/DshTaskProgressOverlay/actions/workflows/ci.yml)
+
 > **非官方声明**：本项目是独立第三方开源插件，与 DeepSeek / DeepSeek Harness 官方不存在隶属、赞助、代理或背书关系。“DeepSeek Harness / DSH”等名称仅用于说明兼容对象，相关商标归其权利人所有。
 
 DeepSeek Harness（DSH）的 Windows 本地插件：在桌面最上层显示会话进度卡片，汇总每个会话的标题、运行/等待/完成/失败状态、当前工具、耗时、turn、todo 完成度、子代理和后台任务计数。DSH 运行时自动显示，退出后自动消失。
@@ -21,6 +23,9 @@ overlay/
   build.ps1                使用系统 .NET Framework 编译器构建
 scripts/dev.ps1            本地构建、重启和查看日志的开发辅助脚本
 tests/task-progress.test.mjs  使用合成数据的 Node 自动化测试
+.github/                   CI 工作流、Issue 与 PR 模板
+CONTRIBUTING.md            贡献指南
+CHANGELOG.md               版本更新记录
 LICENSE                    MIT License
 ```
 
@@ -48,6 +53,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\overlay\build.ps1
 ## 隐私与安全
 
 悬浮条只在本机运行：Node 插件默认每次加载生成本次随机的命名管道名，通过 `\\.\pipe\dsh-progress-<pid>-<随机后缀>` 把最小化进度 JSON 发给本机悬浮条进程；没有 HTTP 上传、遥测、自动更新或截图读取。管道无应用层认证或加密，只应视为同机本机通信，详见 [PRIVACY.md](PRIVACY.md) 与 [SECURITY.md](SECURITY.md)。
+
+## 参与贡献
+
+欢迎提交 Issue 与 PR。开发环境、测试命令和提交要求见 [CONTRIBUTING.md](CONTRIBUTING.md)，版本记录见 [CHANGELOG.md](CHANGELOG.md)，问题模板在 [.github/ISSUE_TEMPLATE](.github/ISSUE_TEMPLATE/)。
 
 ## 许可证
 

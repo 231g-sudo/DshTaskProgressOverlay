@@ -1,0 +1,24 @@
+name: 功能建议
+description: 对插件、悬浮条或文档提出改进建议
+title: "[Feature]: "
+body:
+  - type: markdown
+    attributes:
+      value: 请勿在此附上真实会话数据、个人路径或安全漏洞细节。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决的问题
+      description: 当前遇到什么不便，或哪项能力有缺口？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 建议的方案
+      description: 描述你希望的行为或使用方式。
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 其他考虑
+      description: 可选：目前使用的替代方案或限制。
