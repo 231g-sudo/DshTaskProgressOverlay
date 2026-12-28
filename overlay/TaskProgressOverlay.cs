@@ -184,7 +184,10 @@ namespace DshTaskProgress
         private const double MiniHeight = 44.0;
         private const double FullRadius = 18.0;
         private const double MiniRadius = 22.0;
-        private const double ControlRailWidth = 24.0;
+        private const double RowInset = 6.0;
+        private const double FooterHeight = 30.0;
+        private const double FooterButtonRight = 6.0;
+        private const double FooterButtonBottom = 3.0;
         private const double AnchorSlop = 48.0;
         private const double OuterHairline = 0.5;
         private const double LegacyWidth = 360.0;
@@ -519,19 +522,22 @@ namespace DshTaskProgress
             content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            rowHost = new StackPanel { Margin = new Thickness(4, 5, 4 + ControlRailWidth, 0) };
+            rowHost = new StackPanel { Margin = new Thickness(RowInset, RowInset, RowInset, 0) };
             Grid.SetRow(rowHost, 0);
             content.Children.Add(rowHost);
 
             pageText = new TextBlock
             {
                 FontFamily = UiFont,
-                FontSize = 9.5,
-                FontWeight = FontWeights.Normal,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                TextAlignment = TextAlignment.Right,
-                Margin = new Thickness(0, 2, 4 + ControlRailWidth, 6),
-                Visibility = Visibility.Collapsed,
+                FontSize = 10,
+                FontWeight = FontWeights.Medium,
+                Height = FooterHeight,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                TextAlignment = TextAlignment.Left,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(16, 0, 36, 0),
+                Visibility = Visibility.Visible,
             };
             Typography.SetNumeralAlignment(pageText, FontNumeralAlignment.Tabular);
             Grid.SetRow(pageText, 1);
@@ -573,8 +579,8 @@ namespace DshTaskProgress
                 Width = 24,
                 Height = 24,
                 HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 4, 0),
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, FooterButtonRight, FooterButtonBottom),
                 Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(0),
@@ -680,9 +686,9 @@ namespace DshTaskProgress
         private bool IsPointInToggle(Point p)
         {
             if (cardHeight <= 0) return false;
-            double right = CurrentWidth - 4.0;
+            double right = CurrentWidth - (miniMode ? 4.0 : FooterButtonRight);
             double left = right - 24.0;
-            double top = (cardHeight - 24.0) / 2.0;
+            double top = miniMode ? (cardHeight - 24.0) / 2.0 : cardHeight - FooterButtonBottom - 24.0;
             return p.X >= left && p.X <= right && p.Y >= top && p.Y <= top + 24.0;
         }
 
@@ -697,11 +703,17 @@ namespace DshTaskProgress
         private void UpdateModeButtonVisual()
         {
             if (modeButton == null || modeChevron == null || palette == null) return;
+            modeButton.VerticalAlignment = miniMode ? VerticalAlignment.Center : VerticalAlignment.Bottom;
+            modeButton.Margin = miniMode
+                ? new Thickness(0, 0, 4, 0)
+                : new Thickness(0, 0, FooterButtonRight, FooterButtonBottom);
             modeChevron.Data = miniMode ? DownChevron : UpChevron;
-            modeChevron.Stroke = Solid(toggleHover ? palette.TitlePrimary : (activeDark ? palette.Meta : palette.ReadMeta));
+            modeChevron.Stroke = Solid(toggleHover
+                ? palette.TitlePrimary
+                : (miniMode && !activeDark ? palette.ReadMeta : palette.Meta));
             modeButton.Background = toggleHover
                 ? Solid(activeDark ? C(0x26FFFFFF) : C(0x130F172A))
-                : Brushes.Transparent;
+                : (miniMode ? Brushes.Transparent : Solid(activeDark ? C(0x10FFFFFF) : C(0x0B0F172A)));
             System.Windows.Automation.AutomationProperties.SetName(modeButton, miniMode ? "展开为完整模式" : "收起为迷你模式");
             System.Windows.Automation.AutomationProperties.SetHelpText(modeButton, miniMode ? "向下展开" : "向上收起");
         }
@@ -1278,7 +1290,7 @@ namespace DshTaskProgress
                 rowHost.Children.Clear();
                 placeholderText.Text = snapshot == null ? "未连接到 DeepSeek Harness" : "等待 DeepSeek Harness 会话";
                 rowHost.Children.Add(placeholderCard);
-                pageText.Visibility = Visibility.Collapsed;
+                pageText.Visibility = Visibility.Visible;
                 pageText.Text = "";
                 lastRenderedPage = -1;
                 lastShownPage = -1;
@@ -1388,10 +1400,10 @@ namespace DshTaskProgress
                 rowHost.BeginAnimation(UIElement.OpacityProperty, fade);
             }
 
-            pageText.Visibility = pages > 1 ? Visibility.Visible : Visibility.Collapsed;
+            pageText.Visibility = Visibility.Visible;
             pageText.Text = pages > 1
                 ? string.Format("{0} / {1}  ·  {2} 个会话", carouselPage + 1, pages, rows.Count)
-                : "";
+                : string.Format("{0} 个会话", rows.Count);
             if (applyLayout) ApplyLayout(perPage, pages > 1);
         }
 
