@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -9,12 +10,14 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Effects;
 using System.Windows.Threading;
-using Ellipse = System.Windows.Shapes.Ellipse;
+using Microsoft.Win32;
 using WinForms = System.Windows.Forms;
 
 namespace DshTaskProgress
@@ -104,6 +107,62 @@ namespace DshTaskProgress
         }
     }
 
+    internal enum RowStateKind
+    {
+        Waiting,
+        Running,
+        Error,
+        UnreadDone,
+        ReadDone
+    }
+
+    internal sealed class ThemePalette
+    {
+        public Color Shadow;
+        public double ShadowOpacity;
+        public double ShadowBlur;
+        public double ShadowDepth;
+        public double MarkerGlowOpacity;
+
+        public Color BaseTop;
+        public Color BaseMid;
+        public Color BaseBottom;
+        public Color SheenTop;
+        public Color SheenMid;
+        public Color SheenClear;
+        public Color RimTop;
+        public Color RimMid;
+        public Color RimBottom;
+
+        public Color NormalBg;
+        public Color NormalBorder;
+        public Color ReadBg;
+        public Color ReadBorder;
+        public Color WaitingBg;
+        public Color WaitingBorder;
+        public Color WaitingTitle;
+        public Color WaitingAccent;
+        public Color ErrorBg;
+        public Color ErrorBorder;
+        public Color ErrorTitle;
+        public Color ErrorAccent;
+        public Color UnreadBg;
+        public Color UnreadBorder;
+        public Color UnreadAccent;
+        public Color UnreadFraction;
+        public Color RunningAccent;
+        public Color ReadAccent;
+        public Color TitlePrimary;
+        public Color ReadTitle;
+        public Color Meta;
+        public Color ReadMeta;
+        public Color Fraction;
+        public Color ReadFraction;
+        public Color Track;
+        public Color ReadTrack;
+        public Color PageText;
+    }
+
     internal sealed class OverlayWindow : Window
     {
         private const int GWL_EXSTYLE = -20;
@@ -121,28 +180,64 @@ namespace DshTaskProgress
         [DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
 
+        private const int CarouselMs = 4000;
+        private const int PageSize = 5;
+        private const double CardWidth = 384.0;
+        private const double ShadowPad = 26.0;
+        private const double AnchorSlop = 48.0;
+        private const double LegacyWidth = 360.0;
+        private const double RowCardHeight = 36.0;
+        private const double RowGap = 2.0;
+        private const double ProgressTrackWidth = 46.0;
+        private static readonly TimeSpan ProgressDuration = TimeSpan.FromMilliseconds(180);
+        private static readonly TimeSpan PageFadeDuration = TimeSpan.FromMilliseconds(150);
+        private static readonly FontFamily UiFont = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI");
+
         private readonly string pipeName;
         private readonly string statePath;
         private readonly DispatcherTimer uiTimer;
         private readonly DispatcherTimer persistTimer;
-        private const int CarouselMs = 4000;
-        private const int PageSize = 5;
 
-        private Border panel;
         private Grid root;
+        private Grid chrome;
+        private Grid content;
+        private Border baseLayer;
+        private Border sheenLayer;
+        private Border rimLayer;
+        private Border placeholderCard;
+        private TextBlock placeholderText;
         private StackPanel rowHost;
         private TextBlock pageText;
+        private readonly Dictionary<string, RowVisual> rowViews = new Dictionary<string, RowVisual>();
+
+        private ThemePalette palette;
+        private bool activeDark;
+        private string themePreference = "system";
+        private DateTime nextThemeCheck = DateTime.MinValue;
+        private WinForms.ToolStripMenuItem themeSystemItem;
+        private WinForms.ToolStripMenuItem themeLightItem;
+        private WinForms.ToolStripMenuItem themeDarkItem;
 
         private Dictionary<string, object> snapshot;
         private bool clickThrough;
-        private bool restored;
-        private bool everConnected;
+        private bool positionReady;
+        private bool legacyRestore;
+        private bool legacyNeedsMigration;
+        private bool hasSavedPosition;
+        private double savedLeft;
+        private double savedTop;
+        private bool anchorBottom;
+        private double anchoredBottomEdge;
+        private double cardHeight;
         private bool exiting;
+
         private int carouselPage;
         private int lastRenderedPage = -1;
+        private int lastShownPage = -1;
         private DateTime carouselAt = DateTime.UtcNow;
         private bool dragging;
         private Point downPoint;
+        private bool everConnected;
         private int failedConnects;
         private WinForms.NotifyIcon tray;
         private System.Drawing.Bitmap trayBitmap;
@@ -159,12 +254,19 @@ namespace DshTaskProgress
             ShowInTaskbar = false;
             ShowActivated = false;
             ResizeMode = ResizeMode.NoResize;
-            Width = 360;
-            Height = 42;
+            Width = CardWidth + ShadowPad * 2.0;
+            Height = 100.0;
+
+            // Theme preference and position live in the same small JSON state file.
+            // Placement is resolved against the first measured card height below.
+            RestoreState();
+            activeDark = ResolveDarkPreference();
+            palette = activeDark ? BuildDarkPalette() : BuildLightPalette();
 
             BuildUi();
-            RestoreState();
             CreateTray();
+            UpdateThemeMenuChecks();
+            Render();
 
             Loaded += OnLoaded;
             SourceInitialized += OnSourceInitialized;
@@ -181,44 +283,288 @@ namespace DshTaskProgress
             thread.Start();
         }
 
+        // ---------- theme ----------
+
+        private static bool ReadSystemUsesLightTheme()
+        {
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", false))
+                {
+                    if (key != null)
+                    {
+                        object value = key.GetValue("AppsUseLightTheme");
+                        if (value != null) return Convert.ToInt32(value) != 0;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return true;
+        }
+
+        private bool ResolveDarkPreference()
+        {
+            if (themePreference == "dark") return true;
+            if (themePreference == "light") return false;
+            return !ReadSystemUsesLightTheme();
+        }
+
+        private void EnsureSystemThemeFresh()
+        {
+            if (themePreference != "system") return;
+            DateTime now = DateTime.UtcNow;
+            if (now < nextThemeCheck) return;
+            nextThemeCheck = now.AddSeconds(1.0);
+            bool dark = !ReadSystemUsesLightTheme();
+            if (dark == activeDark) return;
+            activeDark = dark;
+            palette = dark ? BuildDarkPalette() : BuildLightPalette();
+            ApplyTheme();
+        }
+
+        private void SetThemePreference(string preference)
+        {
+            themePreference = preference == "dark" ? "dark" : (preference == "light" ? "light" : "system");
+            nextThemeCheck = DateTime.UtcNow.AddSeconds(1.0);
+            bool dark = ResolveDarkPreference();
+            activeDark = dark;
+            palette = dark ? BuildDarkPalette() : BuildLightPalette();
+            ApplyTheme();
+            UpdateThemeMenuChecks();
+            if (snapshot != null) Render();
+            PersistState();
+        }
+
+        private void UpdateThemeMenuChecks()
+        {
+            if (themeSystemItem == null) return;
+            themeSystemItem.Checked = themePreference == "system";
+            themeLightItem.Checked = themePreference == "light";
+            themeDarkItem.Checked = themePreference == "dark";
+        }
+
+        private void ApplyTheme()
+        {
+            if (palette == null) return;
+            ApplyThemeToChrome();
+            ApplyThemeToPlaceholder();
+            foreach (RowVisual view in rowViews.Values) view.ApplyPalette(palette);
+        }
+
+        private void ApplyThemeToChrome()
+        {
+            if (chrome == null || palette == null) return;
+            baseLayer.Background = BuildBaseBrush(palette);
+            sheenLayer.Background = BuildSheenBrush(palette);
+            rimLayer.BorderBrush = BuildRimBrush(palette);
+            DropShadowEffect shadow = chrome.Effect as DropShadowEffect;
+            if (shadow != null)
+            {
+                shadow.Color = palette.Shadow;
+                shadow.BlurRadius = palette.ShadowBlur;
+                shadow.ShadowDepth = palette.ShadowDepth;
+                shadow.Direction = 270;
+                shadow.Opacity = palette.ShadowOpacity;
+            }
+            pageText.Foreground = Solid(palette.PageText);
+        }
+
+        private void ApplyThemeToPlaceholder()
+        {
+            if (placeholderCard == null || palette == null) return;
+            placeholderCard.Background = Solid(palette.ReadBg);
+            placeholderCard.BorderBrush = Solid(palette.ReadBorder);
+            placeholderText.Foreground = Solid(palette.ReadMeta);
+        }
+
+        private static ThemePalette BuildDarkPalette()
+        {
+            ThemePalette p = new ThemePalette();
+            p.Shadow = C(0xFF020617);
+            p.ShadowOpacity = 0.55;
+            p.ShadowBlur = 32;
+            p.ShadowDepth = 10;
+            p.MarkerGlowOpacity = 0.58;
+
+            p.BaseTop = C(0xF017253C);
+            p.BaseMid = C(0xEE111B2D);
+            p.BaseBottom = C(0xEB0B111D);
+            p.SheenTop = C(0x2ACFE2FF);
+            p.SheenMid = C(0x0AFFFFFF);
+            p.SheenClear = C(0x00FFFFFF);
+            p.RimTop = C(0x66FFFFFF);
+            p.RimMid = C(0x2AFFFFFF);
+            p.RimBottom = C(0x14FFFFFF);
+
+            p.NormalBg = C(0x0FFFFFFF);
+            p.NormalBorder = C(0x17FFFFFF);
+            p.ReadBg = C(0x08FFFFFF);
+            p.ReadBorder = C(0x0FFFFFFF);
+            p.WaitingBg = C(0x21F59E0B);
+            p.WaitingBorder = C(0x40F59E0B);
+            p.WaitingTitle = C(0xFFFDE68A);
+            p.WaitingAccent = C(0xFFFBBF24);
+            p.ErrorBg = C(0x1FF87171);
+            p.ErrorBorder = C(0x40F87171);
+            p.ErrorTitle = C(0xFFFECACA);
+            p.ErrorAccent = C(0xFFF87171);
+            p.UnreadBg = C(0x212DD4BF);
+            p.UnreadBorder = C(0x522DD4BF);
+            p.UnreadAccent = C(0xFF2DD4BF);
+            p.UnreadFraction = C(0xFF5EEAD4);
+            p.RunningAccent = C(0xFF4ADE80);
+            p.ReadAccent = C(0xFF71859C);
+            p.TitlePrimary = C(0xFFF1F5F9);
+            p.ReadTitle = C(0xFF98A8BC);
+            p.Meta = C(0xFF8FA2B8);
+            p.ReadMeta = C(0xFF73869C);
+            p.Fraction = C(0xFFAAB8CA);
+            p.ReadFraction = C(0xFF7F92A7);
+            p.Track = C(0x2A94A3B8);
+            p.ReadTrack = C(0x1F94A3B8);
+            p.PageText = C(0xFF788CA4);
+            return p;
+        }
+
+        private static ThemePalette BuildLightPalette()
+        {
+            ThemePalette p = new ThemePalette();
+            p.Shadow = C(0xFF334155);
+            p.ShadowOpacity = 0.24;
+            p.ShadowBlur = 32;
+            p.ShadowDepth = 10;
+            p.MarkerGlowOpacity = 0.28;
+
+            p.BaseTop = C(0xF7FAFCFF);
+            p.BaseMid = C(0xF5F3F7FD);
+            p.BaseBottom = C(0xF2E9F0FA);
+            p.SheenTop = C(0xD9FFFFFF);
+            p.SheenMid = C(0x26FFFFFF);
+            p.SheenClear = C(0x00FFFFFF);
+            p.RimTop = C(0xF2FFFFFF);
+            p.RimMid = C(0x8CB8C8DA);
+            p.RimBottom = C(0x66A5B8CE);
+
+            p.NormalBg = C(0xC7FFFFFF);
+            p.NormalBorder = C(0x80C7D3E2);
+            p.ReadBg = C(0x8CFFFFFF);
+            p.ReadBorder = C(0x66C7D3E2);
+            p.WaitingBg = C(0x26F59E0B);
+            p.WaitingBorder = C(0x66F59E0B);
+            p.WaitingTitle = C(0xFFB45309);
+            p.WaitingAccent = C(0xFFD97706);
+            p.ErrorBg = C(0x22F43F5E);
+            p.ErrorBorder = C(0x66F43F5E);
+            p.ErrorTitle = C(0xFFBE123C);
+            p.ErrorAccent = C(0xFFE11D48);
+            p.UnreadBg = C(0x2214B8A6);
+            p.UnreadBorder = C(0x6614B8A6);
+            p.UnreadAccent = C(0xFF0D9488);
+            p.UnreadFraction = C(0xFF0F766E);
+            p.RunningAccent = C(0xFF16A34A);
+            p.ReadAccent = C(0xFF94A3B8);
+            p.TitlePrimary = C(0xFF1E2B3F);
+            p.ReadTitle = C(0xFF66768B);
+            p.Meta = C(0xFF5F7188);
+            p.ReadMeta = C(0xFF8392A5);
+            p.Fraction = C(0xFF53667E);
+            p.ReadFraction = C(0xFF8191A5);
+            p.Track = C(0x2464748B);
+            p.ReadTrack = C(0x1A64748B);
+            p.PageText = C(0xFF7B8CA1);
+            return p;
+        }
+
+        // ---------- window and layout ----------
+
         private void BuildUi()
         {
-            root = new Grid { Margin = new Thickness(0) };
+            root = new Grid
+            {
+                Width = CardWidth + ShadowPad * 2.0,
+                Background = Brushes.Transparent,
+            };
+            TextOptions.SetTextFormattingMode(root, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(root, TextRenderingMode.Grayscale);
 
-            rowHost = new StackPanel { Margin = new Thickness(4, 3, 4, 0) };
+            chrome = new Grid
+            {
+                Width = CardWidth,
+                Height = 60,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            baseLayer = new Border { CornerRadius = new CornerRadius(18) };
+            sheenLayer = new Border { CornerRadius = new CornerRadius(18) };
+            rimLayer = new Border
+            {
+                CornerRadius = new CornerRadius(18),
+                BorderThickness = new Thickness(1),
+            };
+            chrome.Children.Add(baseLayer);
+            chrome.Children.Add(sheenLayer);
+            chrome.Children.Add(rimLayer);
+            chrome.Effect = new DropShadowEffect
+            {
+                BlurRadius = 32,
+                ShadowDepth = 10,
+                Direction = 270,
+                RenderingBias = RenderingBias.Quality,
+            };
+            root.Children.Add(chrome);
+
+            content = new Grid
+            {
+                Width = CardWidth,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            rowHost = new StackPanel { Margin = new Thickness(4, 5, 4, 0) };
+            Grid.SetRow(rowHost, 0);
+            content.Children.Add(rowHost);
 
             pageText = new TextBlock
             {
-                Foreground = new SolidColorBrush(Color.FromRgb(120, 138, 158)),
+                FontFamily = UiFont,
                 FontSize = 9.5,
+                FontWeight = FontWeights.Normal,
                 HorizontalAlignment = HorizontalAlignment.Right,
-                Margin = new Thickness(0, 1, 10, 0),
+                TextAlignment = TextAlignment.Right,
+                Margin = new Thickness(0, 2, 16, 6),
                 Visibility = Visibility.Collapsed,
-                Text = "",
             };
+            Typography.SetNumeralAlignment(pageText, FontNumeralAlignment.Tabular);
+            Grid.SetRow(pageText, 1);
+            content.Children.Add(pageText);
 
-            var stack = new StackPanel();
-            stack.Children.Add(rowHost);
-            stack.Children.Add(pageText);
-
-            panel = new Border
+            placeholderCard = new Border
             {
+                Height = RowCardHeight,
                 CornerRadius = new CornerRadius(12),
-                Background = new SolidColorBrush(Color.FromArgb(232, 15, 20, 30)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(38, 255, 255, 255)),
                 BorderThickness = new Thickness(1),
-                Child = stack,
-                Effect = new System.Windows.Media.Effects.DropShadowEffect
-                {
-                    BlurRadius = 18,
-                    ShadowDepth = 2,
-                    Opacity = 0.35,
-                    Color = Colors.Black,
-                },
+                Margin = new Thickness(0, 0, 0, RowGap),
             };
+            placeholderText = new TextBlock
+            {
+                FontFamily = UiFont,
+                FontSize = 10,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(16, 0, 16, 0),
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            };
+            placeholderCard.Child = placeholderText;
 
-            root.Children.Add(panel);
+            root.Children.Add(content);
             Content = root;
+
+            ApplyThemeToChrome();
+            ApplyThemeToPlaceholder();
 
             MouseLeftButtonDown += (s, e) =>
             {
@@ -229,28 +575,18 @@ namespace DshTaskProgress
             MouseMove += (s, e) =>
             {
                 if (clickThrough || e.LeftButton != MouseButtonState.Pressed || dragging) return;
-                var p = e.GetPosition(this);
+                Point p = e.GetPosition(this);
                 if (Math.Abs(p.X - downPoint.X) < 4 && Math.Abs(p.Y - downPoint.Y) < 4) return;
                 dragging = true;
                 try { DragMove(); } catch { }
+                dragging = false;
+                UpdateAnchorAfterDrag();
             };
-        }
-
-        private void ApplyPanelHeight(int visibleRows, bool hasPage)
-        {
-            var lines = Math.Max(1, Math.Min(visibleRows, PageSize));
-            var height = 3 + lines * 32 + (hasPage ? 15 : 0) + 6;
-            if (Math.Abs(Height - height) > 0.5) Height = height;
         }
 
         private void OnLoaded(object sender, RoutedEventArgs e)
         {
-            if (!restored)
-            {
-                var area = SystemParameters.WorkArea;
-                Left = area.Left + (area.Width - Width) / 2;
-                Top = area.Top + 24;
-            }
+            if (!positionReady) Render();
         }
 
         private void OnSourceInitialized(object sender, EventArgs e)
@@ -298,17 +634,25 @@ namespace DshTaskProgress
                 clickThrough = thru.Checked;
                 ApplyClickThrough();
             };
+
+            var themeMenu = new WinForms.ToolStripMenuItem("主题");
+            themeSystemItem = new WinForms.ToolStripMenuItem("跟随系统");
+            themeLightItem = new WinForms.ToolStripMenuItem("浅色");
+            themeDarkItem = new WinForms.ToolStripMenuItem("深色");
+            themeSystemItem.Click += (s, e) => SetThemePreference("system");
+            themeLightItem.Click += (s, e) => SetThemePreference("light");
+            themeDarkItem.Click += (s, e) => SetThemePreference("dark");
+            themeMenu.DropDownItems.Add(themeSystemItem);
+            themeMenu.DropDownItems.Add(themeLightItem);
+            themeMenu.DropDownItems.Add(themeDarkItem);
+
             var reset = new WinForms.ToolStripMenuItem("回到顶部居中");
-            reset.Click += (s, e) =>
-            {
-                var area = SystemParameters.WorkArea;
-                Left = area.Left + (area.Width - Width) / 2;
-                Top = area.Top + 24;
-            };
+            reset.Click += (s, e) => ResetPosition();
             var quit = new WinForms.ToolStripMenuItem("退出");
             quit.Click += (s, e) => Quit();
             menu.Items.Add(toggle);
             menu.Items.Add(thru);
+            menu.Items.Add(themeMenu);
             menu.Items.Add(reset);
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add(quit);
@@ -348,6 +692,160 @@ namespace DshTaskProgress
             }
             Application.Current.Shutdown();
         }
+
+        private double MeasureContentHeight()
+        {
+            content.Width = CardWidth;
+            content.Height = double.NaN;
+            content.InvalidateMeasure();
+            content.Measure(new Size(CardWidth, double.PositiveInfinity));
+            double measured = Math.Ceiling(content.DesiredSize.Height);
+            return measured > 0 ? measured : RowCardHeight + 7.0;
+        }
+
+        private void ApplyGeometry(double newLeft, double newTop, double newCardHeight)
+        {
+            cardHeight = newCardHeight;
+            double outerWidth = CardWidth + ShadowPad * 2.0;
+            double outerHeight = newCardHeight + ShadowPad * 2.0;
+            Width = outerWidth;
+            Height = outerHeight;
+            root.Width = outerWidth;
+            root.Height = outerHeight;
+            chrome.Width = CardWidth;
+            chrome.Height = newCardHeight;
+            content.Width = CardWidth;
+            content.Height = newCardHeight;
+            Left = newLeft - ShadowPad;
+            Top = newTop - ShadowPad;
+        }
+
+        private void ApplyLayout(int visibleRows, bool hasPage)
+        {
+            double newCardHeight = MeasureContentHeight();
+            Rect area = SystemParameters.WorkArea;
+            double maxLeft = Math.Max(area.Left, area.Right - CardWidth);
+            double maxTop = Math.Max(area.Top, area.Bottom - newCardHeight);
+            double newLeft;
+            double newTop;
+
+            if (legacyNeedsMigration && snapshot != null)
+            {
+                // Version 1 had no shadow padding and a 360px card. Keep a card
+                // that lived near the right/bottom edge pinned there; otherwise
+                // keep its top-left. Either way, nudge the full card into work.
+                double oldRight = savedLeft + LegacyWidth;
+                double oldBottom = savedTop + LegacyHeight(visibleRows, hasPage);
+                double gapRight = area.Right - oldRight;
+                double gapBottom = area.Bottom - oldBottom;
+                bool nearRight = gapRight >= -AnchorSlop && gapRight <= AnchorSlop;
+                bool nearBottom = gapBottom >= -AnchorSlop && gapBottom <= AnchorSlop;
+                newLeft = nearRight ? oldRight - CardWidth : savedLeft;
+                newTop = nearBottom ? oldBottom - newCardHeight : savedTop;
+                newLeft = Clamp(newLeft, area.Left, maxLeft);
+                newTop = Clamp(newTop, area.Top, maxTop);
+                anchorBottom = nearBottom || (maxTop > area.Top && newTop >= maxTop - 0.5);
+                anchoredBottomEdge = newTop + newCardHeight;
+                positionReady = true;
+                legacyNeedsMigration = false;
+                Diag.Log(string.Format("migrated v1 layout: old=({0:0.##},{1:0.##}) new=({2:0.##},{3:0.##}) card={4:0.##}x{5:0.##} anchorBottom={6}",
+                    savedLeft, savedTop, newLeft, newTop, CardWidth, newCardHeight, anchorBottom));
+            }
+            else if (!positionReady)
+            {
+                if (hasSavedPosition && legacyRestore)
+                {
+                    // The first frame can arrive just after Show(). Hold the old
+                    // position provisionally until the real row count is known.
+                    newLeft = Clamp(savedLeft, area.Left, maxLeft);
+                    newTop = Clamp(savedTop, area.Top, maxTop);
+                    anchorBottom = false;
+                    anchoredBottomEdge = newTop + newCardHeight;
+                    positionReady = true;
+                }
+                else if (hasSavedPosition)
+                {
+                    newLeft = Clamp(savedLeft, area.Left, maxLeft);
+                    newTop = anchorBottom ? anchoredBottomEdge - newCardHeight : savedTop;
+                    newTop = Clamp(newTop, area.Top, maxTop);
+                    anchoredBottomEdge = newTop + newCardHeight;
+                    positionReady = true;
+                }
+                else
+                {
+                    newLeft = Clamp(area.Left + (area.Width - CardWidth) / 2.0, area.Left, maxLeft);
+                    newTop = Clamp(area.Top + 24.0, area.Top, maxTop);
+                    anchorBottom = false;
+                    anchoredBottomEdge = newTop + newCardHeight;
+                    positionReady = true;
+                }
+            }
+            else
+            {
+                double currentLeft = Left + ShadowPad;
+                double currentTop = Top + ShadowPad;
+                bool sizeChanged = Math.Abs(newCardHeight - cardHeight) > 0.01;
+                newLeft = currentLeft;
+                newTop = (sizeChanged && anchorBottom) ? anchoredBottomEdge - newCardHeight : currentTop;
+                newLeft = Clamp(newLeft, area.Left, maxLeft);
+                newTop = Clamp(newTop, area.Top, maxTop);
+                anchoredBottomEdge = newTop + newCardHeight;
+            }
+
+            ApplyGeometry(newLeft, newTop, newCardHeight);
+        }
+
+        private void UpdateAnchorAfterDrag()
+        {
+            Rect area = SystemParameters.WorkArea;
+            double currentLeft = Left + ShadowPad;
+            double currentTop = Top + ShadowPad;
+            double bottom = currentTop + cardHeight;
+            double gap = area.Bottom - bottom;
+            anchorBottom = gap >= -AnchorSlop && gap <= AnchorSlop;
+            double maxLeft = Math.Max(area.Left, area.Right - CardWidth);
+            double maxTop = Math.Max(area.Top, area.Bottom - cardHeight);
+            double newLeft = Clamp(currentLeft, area.Left, maxLeft);
+            double newTop = Clamp(currentTop, area.Top, maxTop);
+            if (anchorBottom)
+            {
+                anchoredBottomEdge = Math.Min(area.Bottom, bottom);
+                newTop = Clamp(anchoredBottomEdge - cardHeight, area.Top, maxTop);
+            }
+            anchoredBottomEdge = newTop + cardHeight;
+            Left = newLeft - ShadowPad;
+            Top = newTop - ShadowPad;
+        }
+
+        private void ResetPosition()
+        {
+            Rect area = SystemParameters.WorkArea;
+            double maxLeft = Math.Max(area.Left, area.Right - CardWidth);
+            double maxTop = Math.Max(area.Top, area.Bottom - cardHeight);
+            double newLeft = Clamp(area.Left + (area.Width - CardWidth) / 2.0, area.Left, maxLeft);
+            double newTop = Clamp(area.Top + 24.0, area.Top, maxTop);
+            anchorBottom = false;
+            anchoredBottomEdge = newTop + cardHeight;
+            legacyNeedsMigration = false;
+            positionReady = true;
+            ApplyGeometry(newLeft, newTop, cardHeight);
+            PersistState();
+        }
+
+        private static double Clamp(double value, double min, double max)
+        {
+            if (value < min) return min;
+            if (value > max) return max;
+            return value;
+        }
+
+        private static double LegacyHeight(int visibleRows, bool hasPage)
+        {
+            int lines = Math.Max(1, Math.Min(visibleRows, PageSize));
+            return 3.0 + lines * 32.0 + (hasPage ? 15.0 : 0.0) + 6.0;
+        }
+
+        // ---------- pipe ----------
 
         private void PipeLoop()
         {
@@ -431,6 +929,23 @@ namespace DshTaskProgress
             return 0;
         }
 
+        // Row keys must work for both snapshot shapes: the local plugin sends a
+        // session id, while the privacy-hardened plugin strips ids and only keeps
+        // display fields. Prefer id, then a stable combination of visible fields.
+        private static string RowKey(Dictionary<string, object> row, int index)
+        {
+            string id = Str(row, "id");
+            if (id.Length > 0) return "id|" + id;
+            string title = Str(row, "title");
+            long startedAt = Num(row, "startedAt");
+            long turn = Num(row, "turn");
+            if (title.Length > 0 || startedAt > 0 || turn > 0)
+            {
+                return "row|" + title + "|" + startedAt.ToString(CultureInfo.InvariantCulture) + "|" + turn.ToString(CultureInfo.InvariantCulture);
+            }
+            return "index|" + index.ToString(CultureInfo.InvariantCulture);
+        }
+
         private static bool Flag(Dictionary<string, object> dict, string key)
         {
             object value;
@@ -452,26 +967,35 @@ namespace DshTaskProgress
             return result;
         }
 
+        // ---------- render ----------
+
         private void Render()
         {
             if (exiting) return;
+            EnsureSystemThemeFresh();
 
             var rows = Rows(snapshot, "sessions");
             if (rows.Count == 0)
             {
+                rowViews.Clear();
                 rowHost.Children.Clear();
-                rowHost.Children.Add(BuildPlaceholder(snapshot == null ? "未连接到 DeepSeek Harness" : "等待 DeepSeek Harness 会话"));
+                placeholderText.Text = snapshot == null ? "未连接到 DeepSeek Harness" : "等待 DeepSeek Harness 会话";
+                rowHost.Children.Add(placeholderCard);
                 pageText.Visibility = Visibility.Collapsed;
                 pageText.Text = "";
-                ApplyPanelHeight(1, false);
                 lastRenderedPage = -1;
+                lastShownPage = -1;
+                rowHost.BeginAnimation(UIElement.OpacityProperty, null);
+                rowHost.Opacity = 1.0;
+                ApplyLayout(1, false);
                 return;
             }
 
-            var pages = (rows.Count + PageSize - 1) / PageSize;
-            var perPage = (rows.Count + pages - 1) / pages;
+            int pages = (rows.Count + PageSize - 1) / PageSize;
+            int perPage = (rows.Count + pages - 1) / pages;
             if (perPage < 1) perPage = 1;
-            var now = DateTime.UtcNow;
+            if (perPage > PageSize) perPage = PageSize;
+            DateTime now = DateTime.UtcNow;
             if (pages <= 1)
             {
                 carouselPage = 0;
@@ -488,110 +1012,125 @@ namespace DshTaskProgress
                 carouselAt = now;
             }
 
-            var start = carouselPage * perPage;
+            int start = carouselPage * perPage;
             if (start != lastRenderedPage)
             {
                 lastRenderedPage = start;
                 Diag.Log(string.Format("page {0}/{1} rows={2}", carouselPage + 1, pages, rows.Count));
             }
-            var nowMs = NowMs();
-            rowHost.Children.Clear();
-            for (var i = start; i < rows.Count && i < start + perPage; i++)
+
+            long nowMs = NowMs();
+            // Anonymised snapshots have no id, so derive one key per snapshot
+            // row up front and disambiguate rare collisions before touching
+            // rowViews. Every row then owns exactly one RowVisual for this tick.
+            var keys = new string[rows.Count];
+            var usedKeys = new HashSet<string>();
+            for (int i = 0; i < rows.Count; i++)
             {
-                rowHost.Children.Add(BuildRow(rows[i], nowMs));
+                string baseKey = RowKey(rows[i], i);
+                string key = baseKey;
+                int suffix = 2;
+                while (!usedKeys.Add(key)) key = baseKey + "#" + suffix++.ToString(CultureInfo.InvariantCulture);
+                keys[i] = key;
+            }
+            var desired = new List<RowVisual>();
+            for (int i = start; i < rows.Count && i < start + perPage; i++)
+            {
+                string key = keys[i];
+                RowVisual view;
+                bool isNew = !rowViews.TryGetValue(key, out view);
+                if (isNew)
+                {
+                    view = new RowVisual();
+                    rowViews[key] = view;
+                }
+                UpdateRow(view, rows[i], nowMs, palette, !isNew);
+                desired.Add(view);
+            }
+
+            // Rows off screen are no longer in the session snapshot; release them.
+            if (rowViews.Count > rows.Count)
+            {
+                var live = new HashSet<string>();
+                for (int i = 0; i < rows.Count; i++) live.Add(keys[i]);
+                var stale = new List<string>();
+                foreach (string key in rowViews.Keys) if (!live.Contains(key)) stale.Add(key);
+                for (int i = 0; i < stale.Count; i++) rowViews.Remove(stale[i]);
+            }
+
+            // Retain row controls between ticks. Clearing and rebuilding every
+            // 500ms would restart the progress transition instead of letting it
+            // settle. Only rebuild the child list when membership or order moves.
+            bool sameChildren = rowHost.Children.Count == desired.Count;
+            if (sameChildren)
+            {
+                for (int i = 0; i < desired.Count; i++)
+                {
+                    if (!ReferenceEquals(rowHost.Children[i], desired[i].Card))
+                    {
+                        sameChildren = false;
+                        break;
+                    }
+                }
+            }
+            if (!sameChildren)
+            {
+                rowHost.Children.Clear();
+                for (int i = 0; i < desired.Count; i++) rowHost.Children.Add(desired[i].Card);
+            }
+
+            bool pageChanged = carouselPage != lastShownPage;
+            lastShownPage = carouselPage;
+            if (pageChanged)
+            {
+                rowHost.BeginAnimation(UIElement.OpacityProperty, null);
+                rowHost.Opacity = 1.0;
+                DoubleAnimation fade = new DoubleAnimation(0.0, 1.0, PageFadeDuration);
+                fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                fade.FillBehavior = FillBehavior.HoldEnd;
+                rowHost.BeginAnimation(UIElement.OpacityProperty, fade);
             }
 
             pageText.Visibility = pages > 1 ? Visibility.Visible : Visibility.Collapsed;
             pageText.Text = pages > 1
                 ? string.Format("{0} / {1}  ·  {2} 个会话", carouselPage + 1, pages, rows.Count)
                 : "";
-            ApplyPanelHeight(perPage, pages > 1);
+            ApplyLayout(perPage, pages > 1);
         }
 
-        private FrameworkElement BuildPlaceholder(string message)
+        private void UpdateRow(RowVisual view, Dictionary<string, object> row, long now, ThemePalette p, bool animate)
         {
-            var grid = new Grid { Height = 32 };
-            grid.Children.Add(new TextBlock
-            {
-                Text = message,
-                Foreground = new SolidColorBrush(Color.FromRgb(120, 138, 158)),
-                FontSize = 10,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(10, 0, 10, 0),
-                TextTrimming = TextTrimming.CharacterEllipsis,
-            });
-            return grid;
-        }
-
-        private FrameworkElement BuildRow(Dictionary<string, object> row, long now)
-        {
-            var isRunning = Flag(row, "running");
-            var status = Str(row, "status");
-            var isWaiting = status == "waiting" || Flag(row, "waiting");
-            var isError = status == "error";
+            bool isRunning = Flag(row, "running");
+            string status = Str(row, "status");
+            bool isWaiting = status == "waiting" || Flag(row, "waiting");
+            bool isError = status == "error";
             // A finished turn reads green only while the user has not opened the
             // session yet, matching the green dot DSH's own session list shows.
-            // Once that page is viewed the mark clears and the row goes back grey.
-            var isDone = !isRunning && !isWaiting && !isError && status == "done" && Flag(row, "unread");
-            var statusColor = isWaiting
-                ? Color.FromRgb(245, 158, 11)
+            bool isDone = !isRunning && !isWaiting && !isError && status == "done" && Flag(row, "unread");
+            RowStateKind kind = isWaiting
+                ? RowStateKind.Waiting
                 : (isError
-                    ? Color.FromRgb(248, 113, 113)
+                    ? RowStateKind.Error
                     : (isRunning
-                        ? Color.FromRgb(74, 222, 128)
-                        : (isDone ? Color.FromRgb(52, 211, 153) : Color.FromRgb(148, 163, 184))));
+                        ? RowStateKind.Running
+                        : (isDone ? RowStateKind.UnreadDone : RowStateKind.ReadDone)));
 
-            var grid = new Grid { Height = 32 };
-            // A finished row reads as one green band, not only a green marker.
-            if (isDone)
-            {
-                grid.Background = new SolidColorBrush(Color.FromArgb(48, 52, 211, 153));
-            }
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var marker = new Border
-            {
-                Width = 3,
-                Height = 15,
-                CornerRadius = new CornerRadius(2),
-                Background = new SolidColorBrush(statusColor),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(4, 0, 7, 0),
-            };
-            Grid.SetColumn(marker, 0);
-            grid.Children.Add(marker);
+            string title = Str(row, "title");
+            if (string.IsNullOrEmpty(title)) title = "未命名会话";
 
-            var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            var title = Str(row, "title");
-            var titleBlock = new TextBlock
-            {
-                Foreground = new SolidColorBrush(isWaiting
-                    ? Color.FromRgb(253, 230, 138)
-                    : (isError
-                        ? Color.FromRgb(254, 202, 202)
-                        : (isRunning ? Color.FromRgb(241, 245, 249)
-                            : (isDone ? Color.FromRgb(209, 250, 229) : Color.FromRgb(148, 163, 184))))),
-                FontSize = 11.5,
-                FontWeight = isRunning || isError || isWaiting || isDone ? FontWeights.SemiBold : FontWeights.Normal,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Text = string.IsNullOrEmpty(title) ? "未命名会话" : title,
-            };
-            text.Children.Add(titleBlock);
-
-            var tool = Str(row, "tool");
-            var turn = Num(row, "turn");
-            var started = Num(row, "startedAt");
-            var jobs = (int)Num(row, "jobs");
-            var elapsed = (isRunning || isWaiting) && started > 0 && now > started ? FormatElapsed(now - started) : "";
+            string tool = Str(row, "tool");
+            long turn = Num(row, "turn");
+            long started = Num(row, "startedAt");
+            long jobs = Num(row, "jobs");
+            string elapsed = (isRunning || isWaiting) && started > 0 && now > started ? FormatElapsed(now - started) : "";
             var parts = new List<string>();
             if (isWaiting)
             {
                 // An approval and a question both park the turn on the human, but
                 // they read differently: one needs a permit, the other an answer.
-                var approvalTool = Str(row, "approvalTool");
-                var waitKind = Str(row, "waitKind");
-                var waitLabel = waitKind == "question" ? "等待回答" : "等待审批";
+                string approvalTool = Str(row, "approvalTool");
+                string waitKind = Str(row, "waitKind");
+                string waitLabel = waitKind == "question" ? "等待回答" : "等待审批";
                 parts.Add(string.IsNullOrEmpty(approvalTool) ? waitLabel : waitLabel + " " + approvalTool);
             }
             else
@@ -602,8 +1141,8 @@ namespace DshTaskProgress
             }
             if ((isRunning || isWaiting) && turn > 0) parts.Add("turn " + turn);
             if (elapsed.Length > 0) parts.Add(elapsed);
-            var subs = (int)Num(row, "subagents");
-            var subsActive = (int)Num(row, "subagentsActive");
+            long subs = Num(row, "subagents");
+            long subsActive = Num(row, "subagentsActive");
             if (subs > 0)
             {
                 parts.Add(subsActive > 0
@@ -611,75 +1150,11 @@ namespace DshTaskProgress
                     : string.Format("子代理 {0} 次", subs));
             }
             if (jobs > 0) parts.Add(string.Format("后台任务 {0} 个", jobs));
-            var subBlock = new TextBlock
-            {
-                Foreground = new SolidColorBrush(isWaiting
-                    ? Color.FromRgb(217, 170, 60)
-                    : (isError
-                        ? Color.FromRgb(220, 140, 140)
-                        : (isDone ? Color.FromRgb(110, 231, 183) : Color.FromRgb(120, 138, 158)))),
-                FontSize = 9.5,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(0, 1, 0, 0),
-                Text = string.Join("  ·  ", parts.ToArray()),
-            };
-            text.Children.Add(subBlock);
-            Grid.SetColumn(text, 1);
-            grid.Children.Add(text);
 
-            var done = Num(row, "todoDone");
-            var total = Num(row, "todoTotal");
-            if (total > 0)
-            {
-                var tail = new StackPanel
-                {
-                    VerticalAlignment = VerticalAlignment.Center,
-                    HorizontalAlignment = HorizontalAlignment.Right,
-                    Margin = new Thickness(6, 0, 4, 0),
-                    Width = 34,
-                };
-                tail.Children.Add(new TextBlock
-                {
-                    Foreground = new SolidColorBrush(isDone ? Color.FromRgb(110, 231, 183) : Color.FromRgb(148, 163, 184)),
-                    FontSize = 9.5,
-                    HorizontalAlignment = HorizontalAlignment.Right,
-                    Text = string.Format("{0}/{1}", done, total),
-                });
-                var miniBg = new Border
-                {
-                    Width = 34,
-                    Height = 3,
-                    CornerRadius = new CornerRadius(1.5),
-                    Background = new SolidColorBrush(Color.FromArgb(40, 148, 163, 184)),
-                    Margin = new Thickness(0, 2, 0, 0),
-                    HorizontalAlignment = HorizontalAlignment.Right,
-                    ClipToBounds = true,
-                };
-                miniBg.Child = new Border
-                {
-                    Width = 34.0 * Math.Min(1.0, Math.Max(0.0, (double)done / total)),
-                    Height = 3,
-                    CornerRadius = new CornerRadius(1.5),
-                    Background = new SolidColorBrush(isRunning || isError || isWaiting || isDone
-                        ? statusColor
-                        : Color.FromArgb(90, 148, 163, 184)),
-                    HorizontalAlignment = HorizontalAlignment.Left,
-                };
-                tail.Children.Add(miniBg);
-                Grid.SetColumn(tail, 2);
-                grid.Children.Add(tail);
-            }
-
-            return grid;
-        }
-
-        private void RenderDisconnected()
-        {
-            if (exiting) return;
-            rowHost.Children.Clear();
-            rowHost.Children.Add(BuildPlaceholder("未连接到 DeepSeek Harness"));
-            pageText.Visibility = Visibility.Collapsed;
-            pageText.Text = "";
+            if (!view.HasStyle || view.Kind != kind || !ReferenceEquals(view.CurrentPalette, p))
+                view.SetStyle(p, kind);
+            view.UpdateContent(title, string.Join(" · ", parts.ToArray()));
+            view.UpdateProgress(Num(row, "todoDone"), Num(row, "todoTotal"), animate);
         }
 
         private static long NowMs()
@@ -690,11 +1165,210 @@ namespace DshTaskProgress
         private static string FormatElapsed(long ms)
         {
             if (ms < 0) ms = 0;
-            var span = TimeSpan.FromMilliseconds(ms);
+            TimeSpan span = TimeSpan.FromMilliseconds(ms);
             if (span.TotalHours >= 1) return string.Format("{0}h{1:00}m", (int)span.TotalHours, span.Minutes);
             if (span.TotalMinutes >= 1) return string.Format("{0}m{1:00}s", (int)span.TotalMinutes, span.Seconds);
             return string.Format("{0}s", span.Seconds);
         }
+
+        // ---------- retained row ----------
+
+        private sealed class RowVisual
+        {
+            public readonly Border Card;
+            public RowStateKind Kind;
+            public ThemePalette CurrentPalette;
+            public bool HasStyle;
+            private readonly Border marker;
+            private readonly TextBlock title;
+            private readonly TextBlock meta;
+            private readonly StackPanel tail;
+            private readonly TextBlock fraction;
+            private readonly Border track;
+            private readonly Border fill;
+            private bool hasProgress;
+            private double progressTarget;
+
+            public RowVisual()
+            {
+                Card = new Border
+                {
+                    Height = RowCardHeight,
+                    CornerRadius = new CornerRadius(12),
+                    BorderThickness = new Thickness(1),
+                    Margin = new Thickness(0, 0, 0, RowGap),
+                };
+
+                Grid grid = new Grid();
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                marker = new Border
+                {
+                    Width = 3.5,
+                    Height = 18,
+                    CornerRadius = new CornerRadius(2),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(10, 0, 8, 0),
+                };
+                DropShadowEffect glow = new DropShadowEffect
+                {
+                    BlurRadius = 8,
+                    ShadowDepth = 0,
+                    Direction = 0,
+                    RenderingBias = RenderingBias.Quality,
+                };
+                marker.Effect = glow;
+                Grid.SetColumn(marker, 0);
+                grid.Children.Add(marker);
+
+                StackPanel text = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                title = new TextBlock
+                {
+                    FontFamily = UiFont,
+                    FontSize = 12.5,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                };
+                meta = new TextBlock
+                {
+                    FontFamily = UiFont,
+                    FontSize = 10,
+                    FontWeight = FontWeights.Normal,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Margin = new Thickness(0, 1, 0, 0),
+                };
+                text.Children.Add(title);
+                text.Children.Add(meta);
+                Grid.SetColumn(text, 1);
+                grid.Children.Add(text);
+
+                tail = new StackPanel
+                {
+                    Width = ProgressTrackWidth,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(8, 0, 10, 0),
+                    Visibility = Visibility.Collapsed,
+                };
+                fraction = new TextBlock
+                {
+                    FontFamily = UiFont,
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                };
+                Typography.SetNumeralAlignment(fraction, FontNumeralAlignment.Tabular);
+                tail.Children.Add(fraction);
+
+                track = new Border
+                {
+                    Width = ProgressTrackWidth,
+                    Height = 4,
+                    CornerRadius = new CornerRadius(2),
+                    Margin = new Thickness(0, 2.5, 0, 0),
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    ClipToBounds = true,
+                };
+                fill = new Border
+                {
+                    Height = 4,
+                    Width = 0,
+                    CornerRadius = new CornerRadius(2),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                };
+                track.Child = fill;
+                tail.Children.Add(track);
+                Grid.SetColumn(tail, 2);
+                grid.Children.Add(tail);
+
+                Card.Child = grid;
+            }
+
+            public void ApplyPalette(ThemePalette p)
+            {
+                if (!HasStyle) return;
+                SetStyle(p, Kind);
+            }
+
+            public void SetStyle(ThemePalette p, RowStateKind kind)
+            {
+                Kind = kind;
+                CurrentPalette = p;
+                HasStyle = true;
+                Color accent = AccentFor(p, kind);
+                Card.Background = Solid(RowBackgroundFor(p, kind));
+                Card.BorderBrush = Solid(RowBorderFor(p, kind));
+                marker.Background = BuildMarkerBrush(accent);
+                DropShadowEffect glow = marker.Effect as DropShadowEffect;
+                if (glow != null)
+                {
+                    glow.Color = accent;
+                    glow.Opacity = p.MarkerGlowOpacity;
+                }
+                title.Foreground = Solid(TitleFor(p, kind));
+                title.FontWeight = kind == RowStateKind.ReadDone ? FontWeights.Normal : FontWeights.SemiBold;
+                meta.Foreground = Solid(kind == RowStateKind.ReadDone ? p.ReadMeta : p.Meta);
+                fraction.Foreground = Solid(FractionFor(p, kind));
+                track.Background = Solid(kind == RowStateKind.ReadDone ? p.ReadTrack : p.Track);
+                fill.Background = Solid(accent);
+            }
+
+            public void UpdateContent(string titleText, string metaText)
+            {
+                title.Text = titleText;
+                meta.Text = metaText;
+            }
+
+            public void UpdateProgress(long done, long total, bool animate)
+            {
+                if (total <= 0)
+                {
+                    tail.Visibility = Visibility.Collapsed;
+                    if (hasProgress)
+                    {
+                        fill.BeginAnimation(Border.WidthProperty, null);
+                        fill.Width = 0;
+                    }
+                    hasProgress = false;
+                    progressTarget = 0;
+                    fraction.Text = "";
+                    return;
+                }
+
+                tail.Visibility = Visibility.Visible;
+                fraction.Text = string.Format("{0}/{1}", done, total);
+                double ratio = Math.Max(0.0, Math.Min(1.0, (double)done / (double)total));
+                double target = ProgressTrackWidth * ratio;
+
+                if (!hasProgress)
+                {
+                    fill.BeginAnimation(Border.WidthProperty, null);
+                    fill.Width = target;
+                    hasProgress = true;
+                    progressTarget = target;
+                    if (animate && target > 0.0) StartFillAnimation(0.0, target);
+                }
+                else if (Math.Abs(target - progressTarget) > 0.001)
+                {
+                    double from = fill.Width;
+                    fill.BeginAnimation(Border.WidthProperty, null);
+                    fill.Width = target;
+                    progressTarget = target;
+                    if (animate && Math.Abs(from - target) > 0.01) StartFillAnimation(from, target);
+                }
+            }
+
+            private void StartFillAnimation(double from, double to)
+            {
+                DoubleAnimation animation = new DoubleAnimation(from, to, ProgressDuration);
+                animation.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+                animation.FillBehavior = FillBehavior.HoldEnd;
+                fill.BeginAnimation(Border.WidthProperty, animation);
+            }
+        }
+
+        // ---------- state ----------
 
         private void RestoreState()
         {
@@ -705,9 +1379,35 @@ namespace DshTaskProgress
                 var state = serializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(statePath));
                 if (state == null) return;
                 object value;
-                if (state.TryGetValue("left", out value) && value != null) { Left = Convert.ToDouble(value); restored = true; }
-                if (state.TryGetValue("top", out value) && value != null) { Top = Convert.ToDouble(value); restored = true; }
+                string theme = Str(state, "theme");
+                if (theme == "dark" || theme == "light" || theme == "system") themePreference = theme;
                 if (state.TryGetValue("clickThrough", out value) && value is bool) clickThrough = (bool)value;
+
+                long version = 1;
+                if (state.TryGetValue("version", out value) && value != null) long.TryParse(Convert.ToString(value), out version);
+                if (state.TryGetValue("left", out value) && value != null && state.TryGetValue("top", out value) && value != null)
+                {
+                    double left;
+                    double top;
+                    if (double.TryParse(Convert.ToString(state["left"]), out left) && double.TryParse(Convert.ToString(state["top"]), out top)
+                        && !double.IsNaN(left) && !double.IsNaN(top) && !double.IsInfinity(left) && !double.IsInfinity(top))
+                    {
+                        hasSavedPosition = true;
+                        savedLeft = left;
+                        savedTop = top;
+                        legacyRestore = version < 2;
+                        legacyNeedsMigration = legacyRestore;
+                        if (!legacyRestore)
+                        {
+                            if (state.TryGetValue("anchorBottom", out value) && value is bool) anchorBottom = (bool)value;
+                            if (state.TryGetValue("bottom", out value) && value != null)
+                            {
+                                double bottom;
+                                if (double.TryParse(Convert.ToString(value), out bottom)) anchoredBottomEdge = bottom;
+                            }
+                        }
+                    }
+                }
             }
             catch
             {
@@ -716,14 +1416,21 @@ namespace DshTaskProgress
 
         private void PersistState()
         {
+            if (legacyNeedsMigration || !positionReady) return;
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(statePath));
+                double visualLeft = Left + ShadowPad;
+                double visualTop = Top + ShadowPad;
                 var state = new Dictionary<string, object>
                 {
-                    { "left", Left },
-                    { "top", Top },
+                    { "version", 2 },
+                    { "left", visualLeft },
+                    { "top", visualTop },
+                    { "bottom", visualTop + cardHeight },
+                    { "anchorBottom", anchorBottom },
                     { "clickThrough", clickThrough },
+                    { "theme", themePreference },
                 };
                 var serializer = new JavaScriptSerializer();
                 File.WriteAllText(statePath, serializer.Serialize(state));
@@ -731,6 +1438,137 @@ namespace DshTaskProgress
             catch
             {
             }
+        }
+
+        // ---------- drawing helpers ----------
+
+        private static Color AccentFor(ThemePalette p, RowStateKind kind)
+        {
+            switch (kind)
+            {
+                case RowStateKind.Waiting: return p.WaitingAccent;
+                case RowStateKind.Running: return p.RunningAccent;
+                case RowStateKind.Error: return p.ErrorAccent;
+                case RowStateKind.UnreadDone: return p.UnreadAccent;
+                default: return p.ReadAccent;
+            }
+        }
+
+        private static Color TitleFor(ThemePalette p, RowStateKind kind)
+        {
+            switch (kind)
+            {
+                case RowStateKind.Waiting: return p.WaitingTitle;
+                case RowStateKind.Error: return p.ErrorTitle;
+                case RowStateKind.ReadDone: return p.ReadTitle;
+                default: return p.TitlePrimary;
+            }
+        }
+
+        private static Color FractionFor(ThemePalette p, RowStateKind kind)
+        {
+            if (kind == RowStateKind.UnreadDone) return p.UnreadFraction;
+            if (kind == RowStateKind.ReadDone) return p.ReadFraction;
+            return p.Fraction;
+        }
+
+        private static Color RowBackgroundFor(ThemePalette p, RowStateKind kind)
+        {
+            switch (kind)
+            {
+                case RowStateKind.Waiting: return p.WaitingBg;
+                case RowStateKind.Error: return p.ErrorBg;
+                case RowStateKind.UnreadDone: return p.UnreadBg;
+                case RowStateKind.ReadDone: return p.ReadBg;
+                default: return p.NormalBg;
+            }
+        }
+
+        private static Color RowBorderFor(ThemePalette p, RowStateKind kind)
+        {
+            switch (kind)
+            {
+                case RowStateKind.Waiting: return p.WaitingBorder;
+                case RowStateKind.Error: return p.ErrorBorder;
+                case RowStateKind.UnreadDone: return p.UnreadBorder;
+                case RowStateKind.ReadDone: return p.ReadBorder;
+                default: return p.NormalBorder;
+            }
+        }
+
+        private static LinearGradientBrush BuildBaseBrush(ThemePalette p)
+        {
+            return Grad3(p.BaseTop, p.BaseMid, p.BaseBottom, new Point(0.05, 0.0), new Point(0.95, 1.0));
+        }
+
+        private static LinearGradientBrush BuildSheenBrush(ThemePalette p)
+        {
+            LinearGradientBrush brush = new LinearGradientBrush();
+            brush.StartPoint = new Point(0.0, 0.0);
+            brush.EndPoint = new Point(0.25, 1.0);
+            brush.GradientStops.Add(new GradientStop(p.SheenTop, 0.0));
+            brush.GradientStops.Add(new GradientStop(p.SheenMid, 0.24));
+            brush.GradientStops.Add(new GradientStop(p.SheenClear, 1.0));
+            brush.Freeze();
+            return brush;
+        }
+
+        private static LinearGradientBrush BuildRimBrush(ThemePalette p)
+        {
+            return Grad3(p.RimTop, p.RimMid, p.RimBottom, new Point(0.0, 0.0), new Point(1.0, 1.0));
+        }
+
+        private static LinearGradientBrush BuildMarkerBrush(Color accent)
+        {
+            return Grad2(Blend(accent, Colors.White, 0.28), accent, new Point(0, 0), new Point(0, 1));
+        }
+
+        private static LinearGradientBrush Grad2(Color from, Color to, Point start, Point end)
+        {
+            LinearGradientBrush brush = new LinearGradientBrush();
+            brush.StartPoint = start;
+            brush.EndPoint = end;
+            brush.GradientStops.Add(new GradientStop(from, 0.0));
+            brush.GradientStops.Add(new GradientStop(to, 1.0));
+            brush.Freeze();
+            return brush;
+        }
+
+        private static LinearGradientBrush Grad3(Color from, Color mid, Color to, Point start, Point end)
+        {
+            LinearGradientBrush brush = new LinearGradientBrush();
+            brush.StartPoint = start;
+            brush.EndPoint = end;
+            brush.GradientStops.Add(new GradientStop(from, 0.0));
+            brush.GradientStops.Add(new GradientStop(mid, 0.52));
+            brush.GradientStops.Add(new GradientStop(to, 1.0));
+            brush.Freeze();
+            return brush;
+        }
+
+        private static SolidColorBrush Solid(Color color)
+        {
+            SolidColorBrush brush = new SolidColorBrush(color);
+            brush.Freeze();
+            return brush;
+        }
+
+        private static Color Blend(Color from, Color to, double amount)
+        {
+            return Color.FromArgb(
+                (byte)Math.Round(from.A + (to.A - from.A) * amount),
+                (byte)Math.Round(from.R + (to.R - from.R) * amount),
+                (byte)Math.Round(from.G + (to.G - from.G) * amount),
+                (byte)Math.Round(from.B + (to.B - from.B) * amount));
+        }
+
+        private static Color C(uint argb)
+        {
+            return Color.FromArgb(
+                (byte)((argb >> 24) & 0xFF),
+                (byte)((argb >> 16) & 0xFF),
+                (byte)((argb >> 8) & 0xFF),
+                (byte)(argb & 0xFF));
         }
     }
 }
