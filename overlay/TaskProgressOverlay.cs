@@ -186,6 +186,7 @@ namespace DshTaskProgress
         private const double MiniRadius = 22.0;
         private const double ControlRailWidth = 24.0;
         private const double AnchorSlop = 48.0;
+        private const double OuterHairline = 0.5;
         private const double LegacyWidth = 360.0;
         private const double RowCardHeight = 36.0;
         private const double RowGap = 2.0;
@@ -501,7 +502,7 @@ namespace DshTaskProgress
             rimLayer = new Border
             {
                 CornerRadius = new CornerRadius(FullRadius),
-                BorderThickness = new Thickness(1),
+                BorderThickness = new Thickness(OuterHairline),
             };
             chrome.Children.Add(baseLayer);
             chrome.Children.Add(sheenLayer);
@@ -1534,7 +1535,7 @@ namespace DshTaskProgress
                     Width = MiniWidth,
                     Height = MiniHeight,
                     CornerRadius = new CornerRadius(MiniRadius),
-                    BorderThickness = new Thickness(1),
+                    BorderThickness = new Thickness(OuterHairline),
                     Background = Brushes.Transparent,
                     BorderBrush = Brushes.Transparent,
                 };
