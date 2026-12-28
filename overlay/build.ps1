@@ -1,4 +1,4 @@
-﻿param(
+param(
     [switch]$Clean,
     [string]$OutDir = ''
 )
@@ -44,7 +44,7 @@ foreach ($name in $refs) {
     $refArgs += "/reference:$candidate"
 }
 
-& $csc /nologo /target:winexe /platform:anycpu /optimize+ `
+& $csc /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 `
     "/out:$out" `
     $refArgs `
     $src
