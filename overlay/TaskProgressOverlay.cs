@@ -217,6 +217,7 @@ namespace DshTaskProgress
         private const double RowCardHeight = 36.0;
         private const double RowGap = 2.0;
         private const double ProgressTrackWidth = 46.0;
+        private const long InactivityThresholdMs = 30000;
         private static readonly TimeSpan ProgressDuration = TimeSpan.FromMilliseconds(180);
         private static readonly TimeSpan PageFadeDuration = TimeSpan.FromMilliseconds(150);
         private static readonly FontFamily UiFont = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI");
@@ -281,6 +282,9 @@ namespace DshTaskProgress
         private bool showTodo = true;
         private bool showMiniOthers = true;
         private bool showFooterStats = true;
+        private bool showApprovalInfo = false;
+        private bool showStep = false;
+        private bool showInactivity = false;
 
         private ThemePalette palette;
         private bool activeDark;
@@ -1195,7 +1199,11 @@ namespace DshTaskProgress
             });
             AddSettingsGroup(panel, "完整行附加信息", new string[]
             {
-                "turn N", "耗时", "子代理次数与并发", "后台任务数", "todo 分数与进度条"
+                "turn N", "step N", "耗时", "子代理次数与并发", "后台任务数", "todo 分数与进度条"
+            });
+            AddSettingsGroup(panel, "等待与活跃度", new string[]
+            {
+                "审批说明与来源", "无新事件时长"
             });
             AddSettingsGroup(panel, "迷你胶囊", new string[]
             {
@@ -1429,30 +1437,36 @@ namespace DshTaskProgress
 
         private void UpdateSettingsChecksFromOptions()
         {
-            if (settingsChecks.Count != 9) return;
+            if (settingsChecks.Count != 12) return;
             settingsChecks[0].IsChecked = showStatus;
             settingsChecks[1].IsChecked = showTool;
             settingsChecks[2].IsChecked = showTurn;
-            settingsChecks[3].IsChecked = showElapsed;
-            settingsChecks[4].IsChecked = showSubagents;
-            settingsChecks[5].IsChecked = showJobs;
-            settingsChecks[6].IsChecked = showTodo;
-            settingsChecks[7].IsChecked = showMiniOthers;
-            settingsChecks[8].IsChecked = showFooterStats;
+            settingsChecks[3].IsChecked = showStep;
+            settingsChecks[4].IsChecked = showElapsed;
+            settingsChecks[5].IsChecked = showSubagents;
+            settingsChecks[6].IsChecked = showJobs;
+            settingsChecks[7].IsChecked = showTodo;
+            settingsChecks[8].IsChecked = showApprovalInfo;
+            settingsChecks[9].IsChecked = showInactivity;
+            settingsChecks[10].IsChecked = showMiniOthers;
+            settingsChecks[11].IsChecked = showFooterStats;
         }
 
         private void ReadSettingsChecksFromOptions()
         {
-            if (settingsChecks.Count != 9) return;
+            if (settingsChecks.Count != 12) return;
             showStatus = Checked(settingsChecks[0]);
             showTool = Checked(settingsChecks[1]);
             showTurn = Checked(settingsChecks[2]);
-            showElapsed = Checked(settingsChecks[3]);
-            showSubagents = Checked(settingsChecks[4]);
-            showJobs = Checked(settingsChecks[5]);
-            showTodo = Checked(settingsChecks[6]);
-            showMiniOthers = Checked(settingsChecks[7]);
-            showFooterStats = Checked(settingsChecks[8]);
+            showStep = Checked(settingsChecks[3]);
+            showElapsed = Checked(settingsChecks[4]);
+            showSubagents = Checked(settingsChecks[5]);
+            showJobs = Checked(settingsChecks[6]);
+            showTodo = Checked(settingsChecks[7]);
+            showApprovalInfo = Checked(settingsChecks[8]);
+            showInactivity = Checked(settingsChecks[9]);
+            showMiniOthers = Checked(settingsChecks[10]);
+            showFooterStats = Checked(settingsChecks[11]);
         }
 
         private void SettingsCheckChanged(object sender, RoutedEventArgs e)
@@ -1475,6 +1489,9 @@ namespace DshTaskProgress
             showTodo = true;
             showMiniOthers = true;
             showFooterStats = true;
+            showApprovalInfo = false;
+            showStep = false;
+            showInactivity = false;
             UpdateSettingsChecksFromOptions();
             updatingSettingsUi = false;
             PersistState();
@@ -2199,9 +2216,12 @@ namespace DshTaskProgress
 
             string tool = Str(row, "tool");
             long turn = Num(row, "turn");
+            long step = Num(row, "step");
             long started = Num(row, "startedAt");
+            long lastEvent = Num(row, "lastEventAt");
             long jobs = Num(row, "jobs");
-            string elapsed = (isRunning || isWaiting) && started > 0 && now > started ? FormatElapsed(now - started) : "";
+            bool active = isRunning || isWaiting;
+            string elapsed = active && started > 0 && now > started ? FormatElapsed(now - started) : "";
             var parts = new List<string>();
             if (showStatus)
             {
@@ -2223,8 +2243,27 @@ namespace DshTaskProgress
                         : (isError ? "失败" : (status == "done" ? "已完成" : "空闲")));
                 }
             }
-            if (showTurn && (isRunning || isWaiting) && turn > 0) parts.Add("turn " + turn);
+            if (showApprovalInfo && isWaiting && Str(row, "waitKind") != "question")
+            {
+                string reason = CollapseWhitespace(Str(row, "approvalReason"));
+                bool fromChild = Flag(row, "approvalFromChild");
+                if (fromChild)
+                {
+                    parts.Add(reason.Length > 0 ? "子代理请求：" + reason : "子代理请求");
+                }
+                else if (reason.Length > 0)
+                {
+                    parts.Add("事由：" + reason);
+                }
+            }
+            if (showTurn && active && turn > 0) parts.Add("turn " + turn);
+            if (showStep && active && step > 0) parts.Add("step " + step);
             if (showElapsed && elapsed.Length > 0) parts.Add(elapsed);
+            if (showInactivity && active && lastEvent > 0 && now > lastEvent)
+            {
+                long quiet = now - lastEvent;
+                if (quiet >= InactivityThresholdMs) parts.Add("无新事件 " + FormatElapsed(quiet));
+            }
             long subs = Num(row, "subagents");
             long subsActive = Num(row, "subagentsActive");
             if (showSubagents && subs > 0)
@@ -2304,6 +2343,29 @@ namespace DshTaskProgress
             if (span.TotalHours >= 1) return string.Format("{0}h{1:00}m", (int)span.TotalHours, span.Minutes);
             if (span.TotalMinutes >= 1) return string.Format("{0}m{1:00}s", (int)span.TotalMinutes, span.Seconds);
             return string.Format("{0}s", span.Seconds);
+        }
+
+        private static string CollapseWhitespace(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            var collapsed = new StringBuilder(text.Length);
+            bool pendingSpace = false;
+            for (int i = 0; i < text.Length; i++)
+            {
+                char ch = text[i];
+                if (char.IsWhiteSpace(ch))
+                {
+                    if (collapsed.Length > 0) pendingSpace = true;
+                    continue;
+                }
+                if (pendingSpace)
+                {
+                    collapsed.Append(' ');
+                    pendingSpace = false;
+                }
+                collapsed.Append(ch);
+            }
+            return collapsed.ToString();
         }
 
         // ---------- compact summary ----------
@@ -2653,6 +2715,9 @@ namespace DshTaskProgress
                         if (elements.TryGetValue("todo", out value) && value is bool) showTodo = (bool)value;
                         if (elements.TryGetValue("miniOthers", out value) && value is bool) showMiniOthers = (bool)value;
                         if (elements.TryGetValue("footerStats", out value) && value is bool) showFooterStats = (bool)value;
+                        if (elements.TryGetValue("approvalInfo", out value) && value is bool) showApprovalInfo = (bool)value;
+                        if (elements.TryGetValue("step", out value) && value is bool) showStep = (bool)value;
+                        if (elements.TryGetValue("inactivity", out value) && value is bool) showInactivity = (bool)value;
                     }
                 }
 
@@ -2718,6 +2783,9 @@ namespace DshTaskProgress
                             { "todo", showTodo },
                             { "miniOthers", showMiniOthers },
                             { "footerStats", showFooterStats },
+                            { "approvalInfo", showApprovalInfo },
+                            { "step", showStep },
+                            { "inactivity", showInactivity },
                         }
                     },
                 };
