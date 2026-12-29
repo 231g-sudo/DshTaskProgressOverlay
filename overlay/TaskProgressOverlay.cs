@@ -1355,7 +1355,7 @@ namespace DshTaskProgress
 
             FrameworkElementFactory tick = new FrameworkElementFactory(typeof(WpfPath));
             tick.Name = "SettingsCheckTick";
-            tick.SetValue(WpfPath.DataProperty, Geometry.Parse("M 2.8,8.1 L 6.2,11.3 L 12.1,4.6"));
+            tick.SetValue(WpfPath.DataProperty, Geometry.Parse("M 1.35,6.15 L 4.75,9.35 L 10.65,2.65"));
             tick.SetValue(WpfPath.StrokeProperty, Solid(C(0xFFFFFFFF)));
             tick.SetValue(WpfPath.StrokeThicknessProperty, 1.65);
             tick.SetValue(WpfPath.StrokeStartLineCapProperty, PenLineCap.Round);
