@@ -10,6 +10,7 @@ using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Interop;
@@ -177,6 +178,19 @@ namespace DshTaskProgress
         [DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
 
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int virtualKey);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out NativePoint point);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativePoint
+        {
+            public int X;
+            public int Y;
+        }
+
         private const int CarouselMs = 4000;
         private const int PageSize = 5;
         private const double CardWidth = 384.0;
@@ -192,8 +206,11 @@ namespace DshTaskProgress
         private const double ControlButtonGap = 4.0;
         private const double MiniModeButtonRight = 4.0;
         private const double FooterThemeButtonRight = FooterButtonRight + ControlButtonSize + ControlButtonGap;
+        private const double FooterSettingsButtonRight = FooterThemeButtonRight + ControlButtonSize + ControlButtonGap;
         private const double MiniThemeButtonRight = MiniModeButtonRight + ControlButtonSize + ControlButtonGap;
         private const double MiniContentRight = MiniThemeButtonRight + ControlButtonSize + ControlButtonGap;
+        private const double SettingsWindowWidth = 328.0;
+        private const double SettingsWindowGap = 10.0;
         private const double AnchorSlop = 48.0;
         private const double OuterHairline = 0.5;
         private const double LegacyWidth = 360.0;
@@ -207,11 +224,15 @@ namespace DshTaskProgress
         private static readonly Geometry DownChevron = Geometry.Parse("M 0,0.5 L 4.5,5 L 9,0.5");
         private static readonly Geometry SunGeometry = CreateSunGeometry();
         private static readonly Geometry MoonGeometry = Geometry.Parse("M 12,3 A 6,6 0 0 0 21,12 A 9,9 0 1 1 12,3 Z");
+        private static readonly Geometry GearGeometry = CreateGearGeometry();
 
         private readonly string pipeName;
         private readonly string statePath;
         private readonly DispatcherTimer uiTimer;
         private readonly DispatcherTimer persistTimer;
+        private readonly DispatcherTimer settingsDismissTimer;
+        private bool settingsPointerWasDown;
+        private bool settingsEscapeWasDown;
 
         private Grid root;
         private Grid chrome;
@@ -222,10 +243,15 @@ namespace DshTaskProgress
         private WpfPath modeChevron;
         private Button themeButton;
         private WpfPath themeGlyph;
+        private Button settingsButton;
+        private WpfPath settingsGlyph;
         private bool toggleHover;
         private bool pressingToggle;
         private bool themeHover;
         private bool pressingTheme;
+        private bool settingsHover;
+        private bool pressingSettings;
+        private bool settingsOpen;
         private bool miniMode;
         private int miniIndex = -1;
         private Border baseLayer;
@@ -236,6 +262,25 @@ namespace DshTaskProgress
         private StackPanel rowHost;
         private TextBlock pageText;
         private readonly Dictionary<string, RowVisual> rowViews = new Dictionary<string, RowVisual>();
+
+        private Window settingsWindow;
+        private Border settingsSurface;
+        private TextBlock settingsTitle;
+        private TextBlock settingsNote;
+        private Button settingsResetButton;
+        private bool settingsResetHover;
+        private bool updatingSettingsUi;
+        private readonly List<TextBlock> settingsGroupLabels = new List<TextBlock>();
+        private readonly List<CheckBox> settingsChecks = new List<CheckBox>();
+        private bool showStatus = true;
+        private bool showTool = true;
+        private bool showTurn = true;
+        private bool showElapsed = true;
+        private bool showSubagents = true;
+        private bool showJobs = true;
+        private bool showTodo = true;
+        private bool showMiniOthers = true;
+        private bool showFooterStats = true;
 
         private ThemePalette palette;
         private bool activeDark;
@@ -293,12 +338,17 @@ namespace DshTaskProgress
             palette = activeDark ? BuildDarkPalette() : BuildLightPalette();
 
             BuildUi();
+            BuildSettingsWindow();
             CreateTray();
             UpdateThemeMenuChecks();
             Render();
 
             Loaded += OnLoaded;
             SourceInitialized += OnSourceInitialized;
+            IsVisibleChanged += delegate
+            {
+                if (!IsVisible && settingsOpen) CloseSettingsWindow();
+            };
 
             uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             uiTimer.Tick += (s, e) => Render();
@@ -307,6 +357,9 @@ namespace DshTaskProgress
             persistTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             persistTimer.Tick += (s, e) => PersistState();
             persistTimer.Start();
+
+            settingsDismissTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
+            settingsDismissTimer.Tick += delegate { CheckSettingsOutsideClick(); };
 
             var thread = new Thread(PipeLoop) { IsBackground = true };
             thread.Start();
@@ -389,6 +442,8 @@ namespace DshTaskProgress
             if (miniView != null) miniView.ApplyPalette(palette);
             UpdateModeButtonVisual();
             UpdateThemeButtonVisual();
+            UpdateSettingsButtonVisual();
+            UpdateSettingsWindowTheme();
         }
 
         private void ApplyThemeToChrome()
@@ -554,7 +609,7 @@ namespace DshTaskProgress
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 TextAlignment = TextAlignment.Left,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(16, 0, FooterThemeButtonRight + ControlButtonSize + RowInset, 0),
+                Margin = new Thickness(16, 0, FooterSettingsButtonRight + ControlButtonSize + RowInset, 0),
                 Visibility = Visibility.Visible,
             };
             Typography.SetNumeralAlignment(pageText, FontNumeralAlignment.Tabular);
@@ -677,14 +732,54 @@ namespace DshTaskProgress
                 pressingTheme = false;
                 UpdateThemeHover(Mouse.GetPosition(this));
             };
+            settingsButton = new Button
+            {
+                Width = ControlButtonSize,
+                Height = ControlButtonSize,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, FooterSettingsButtonRight, FooterButtonBottom),
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(0),
+                Focusable = false,
+                IsTabStop = false,
+                Cursor = Cursors.Hand,
+                Template = buttonTemplate,
+            };
+            settingsGlyph = new WpfPath
+            {
+                Data = GearGeometry,
+                StrokeThickness = 1.5,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+            };
+            settingsButton.Content = settingsGlyph;
+            settingsButton.Click += (s, e) =>
+            {
+                pressingSettings = false;
+                ToggleSettingsWindow();
+                UpdateSettingsHover(Mouse.GetPosition(this));
+            };
+            settingsButton.LostMouseCapture += (s, e) =>
+            {
+                pressingSettings = false;
+                UpdateSettingsHover(Mouse.GetPosition(this));
+            };
             root.Children.Add(modeButton);
             root.Children.Add(themeButton);
+            root.Children.Add(settingsButton);
             Content = root;
 
             ApplyThemeToChrome();
             ApplyThemeToPlaceholder();
             UpdateModeButtonVisual();
             UpdateThemeButtonVisual();
+            UpdateSettingsButtonVisual();
 
             // Preview handlers see the press before the button captures it. The
             // button itself owns clicks; drags may only start on the visible body.
@@ -703,32 +798,42 @@ namespace DshTaskProgress
                     pressingTheme = true;
                     return;
                 }
+                if (IsPointInSettings(p))
+                {
+                    pressingSettings = true;
+                    return;
+                }
+                if (settingsOpen) CloseSettingsWindow("body-press");
                 downPoint = p;
                 dragging = false;
             };
             PreviewMouseMove += (s, e) =>
             {
                 Point p = e.GetPosition(this);
-                if (pressingToggle || pressingTheme) return;
+                if (pressingToggle || pressingTheme || pressingSettings) return;
                 UpdateToggleHover(p);
                 UpdateThemeHover(p);
+                UpdateSettingsHover(p);
                 if (clickThrough || e.LeftButton != MouseButtonState.Pressed || dragging) return;
                 if (!IsPointInVisibleBody(p)) return;
                 if (Math.Abs(p.X - downPoint.X) < 4 && Math.Abs(p.Y - downPoint.Y) < 4) return;
                 dragging = true;
+                if (settingsOpen) CloseSettingsWindow("drag");
                 try { DragMove(); } catch { }
                 dragging = false;
                 UpdateAnchorAfterDrag();
             };
             MouseLeave += (s, e) =>
             {
-                if (pressingToggle || pressingTheme) return;
-                if (toggleHover || themeHover)
+                if (pressingToggle || pressingTheme || pressingSettings) return;
+                if (toggleHover || themeHover || settingsHover)
                 {
                     toggleHover = false;
                     themeHover = false;
+                    settingsHover = false;
                     UpdateModeButtonVisual();
                     UpdateThemeButtonVisual();
+                    UpdateSettingsButtonVisual();
                 }
             };
         }
@@ -767,6 +872,15 @@ namespace DshTaskProgress
             return p.X >= left && p.X <= right && p.Y >= top && p.Y <= top + ControlButtonSize;
         }
 
+        private bool IsPointInSettings(Point p)
+        {
+            if (miniMode || cardHeight <= 0) return false;
+            double right = CurrentWidth - FooterSettingsButtonRight;
+            double left = right - ControlButtonSize;
+            double top = cardHeight - FooterButtonBottom - ControlButtonSize;
+            return p.X >= left && p.X <= right && p.Y >= top && p.Y <= top + ControlButtonSize;
+        }
+
         private void UpdateToggleHover(Point p)
         {
             bool inside = !clickThrough && IsPointInVisibleBody(p) && IsPointInToggle(p);
@@ -781,6 +895,14 @@ namespace DshTaskProgress
             if (inside == themeHover) return;
             themeHover = inside;
             UpdateThemeButtonVisual();
+        }
+
+        private void UpdateSettingsHover(Point p)
+        {
+            bool inside = !clickThrough && IsPointInVisibleBody(p) && IsPointInSettings(p);
+            if (inside == settingsHover) return;
+            settingsHover = inside;
+            UpdateSettingsButtonVisual();
         }
 
         private void UpdateModeButtonVisual()
@@ -819,6 +941,22 @@ namespace DshTaskProgress
             System.Windows.Automation.AutomationProperties.SetHelpText(themeButton, "切换深色 / 浅色主题");
         }
 
+        private void UpdateSettingsButtonVisual()
+        {
+            if (settingsButton == null || settingsGlyph == null || palette == null) return;
+            settingsButton.Visibility = miniMode ? Visibility.Collapsed : Visibility.Visible;
+            settingsGlyph.Stroke = Solid((settingsHover || settingsOpen)
+                ? palette.TitlePrimary
+                : palette.Meta);
+            settingsButton.Background = (settingsHover || settingsOpen)
+                ? Solid(activeDark ? C(0x26FFFFFF) : C(0x130F172A))
+                : Solid(activeDark ? C(0x10FFFFFF) : C(0x0B0F172A));
+            System.Windows.Automation.AutomationProperties.SetName(settingsButton, "显示要素设置");
+            System.Windows.Automation.AutomationProperties.SetHelpText(
+                settingsButton,
+                settingsOpen ? "关闭显示要素设置" : "打开显示要素设置");
+        }
+
         private static Geometry CreateSunGeometry()
         {
             var group = new GeometryGroup();
@@ -834,6 +972,54 @@ namespace DshTaskProgress
             }
             group.Freeze();
             return group;
+        }
+
+        private static Geometry CreateGearGeometry()
+        {
+            var group = new GeometryGroup();
+            var outline = new StreamGeometry();
+            using (StreamGeometryContext context = outline.Open())
+            {
+                const int teeth = 8;
+                const double outerRadius = 7.0;
+                const double innerRadius = 5.15;
+                double halfTooth = Math.PI * 10.0 / 180.0;
+                double pitch = 2.0 * Math.PI / teeth;
+                bool started = false;
+                for (int i = 0; i < teeth; i++)
+                {
+                    double center = i * pitch - Math.PI / 2.0;
+                    Point[] points = new Point[]
+                    {
+                        Polar(12.0, 12.0, outerRadius, center - halfTooth),
+                        Polar(12.0, 12.0, outerRadius, center + halfTooth),
+                        Polar(12.0, 12.0, innerRadius, center + halfTooth),
+                        Polar(12.0, 12.0, innerRadius, center + pitch - halfTooth),
+                    };
+                    foreach (Point point in points)
+                    {
+                        if (!started)
+                        {
+                            context.BeginFigure(point, false, true);
+                            started = true;
+                        }
+                        else
+                        {
+                            context.LineTo(point, true, true);
+                        }
+                    }
+                }
+            }
+            outline.Freeze();
+            group.Children.Add(outline);
+            group.Children.Add(new EllipseGeometry(new Point(12.0, 12.0), 2.05, 2.05));
+            group.Freeze();
+            return group;
+        }
+
+        private static Point Polar(double cx, double cy, double radius, double angle)
+        {
+            return new Point(cx + radius * Math.Cos(angle), cy + radius * Math.Sin(angle));
         }
 
         private void OnLoaded(object sender, RoutedEventArgs e)
@@ -854,6 +1040,7 @@ namespace DshTaskProgress
         {
             var handle = new WindowInteropHelper(this).Handle;
             if (handle == IntPtr.Zero) return;
+            if (clickThrough && settingsOpen) CloseSettingsWindow("click-through");
             int style = GetWindowLong(handle, GWL_EXSTYLE);
             if (clickThrough)
                 style |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
@@ -865,13 +1052,17 @@ namespace DshTaskProgress
             {
                 pressingToggle = false;
                 pressingTheme = false;
+                pressingSettings = false;
                 toggleHover = false;
                 themeHover = false;
+                settingsHover = false;
             }
             if (modeButton != null) modeButton.Cursor = clickThrough ? Cursors.Arrow : Cursors.Hand;
             if (themeButton != null) themeButton.Cursor = clickThrough ? Cursors.Arrow : Cursors.Hand;
+            if (settingsButton != null) settingsButton.Cursor = clickThrough ? Cursors.Arrow : Cursors.Hand;
             UpdateModeButtonVisual();
             UpdateThemeButtonVisual();
+            UpdateSettingsButtonVisual();
         }
 
         private void CreateTray()
@@ -948,12 +1139,462 @@ namespace DshTaskProgress
             exiting = true;
             uiTimer.Stop();
             persistTimer.Stop();
+            CloseSettingsWindow();
             if (tray != null)
             {
                 tray.Visible = false;
                 tray.Dispose();
             }
             Application.Current.Shutdown();
+        }
+
+        // ---------- display element settings ----------
+
+        private void BuildSettingsWindow()
+        {
+            settingsWindow = new Window
+            {
+                Title = "显示要素设置",
+                Width = SettingsWindowWidth,
+                SizeToContent = SizeToContent.Height,
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = true,
+                Background = Brushes.Transparent,
+                ShowInTaskbar = false,
+                ShowActivated = true,
+                Topmost = true,
+                ResizeMode = ResizeMode.NoResize,
+                WindowStartupLocation = WindowStartupLocation.Manual,
+                UseLayoutRounding = true,
+                SnapsToDevicePixels = true,
+            };
+
+            settingsSurface = new Border
+            {
+                CornerRadius = new CornerRadius(16),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(16, 14, 16, 14),
+            };
+            TextOptions.SetTextFormattingMode(settingsSurface, TextFormattingMode.Ideal);
+            TextOptions.SetTextRenderingMode(settingsSurface, TextRenderingMode.Grayscale);
+
+            StackPanel panel = new StackPanel();
+            settingsTitle = new TextBlock
+            {
+                Text = "显示要素",
+                FontFamily = UiFont,
+                FontSize = 13.5,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(1, 0, 0, 1),
+            };
+            panel.Children.Add(settingsTitle);
+
+            AddSettingsGroup(panel, "完整行与迷你摘要", new string[]
+            {
+                "状态说明", "当前工具名"
+            });
+            AddSettingsGroup(panel, "完整行附加信息", new string[]
+            {
+                "turn N", "耗时", "子代理次数与并发", "后台任务数", "todo 分数与进度条"
+            });
+            AddSettingsGroup(panel, "迷你胶囊", new string[]
+            {
+                "其余会话数 +N"
+            });
+            AddSettingsGroup(panel, "完整模式底栏", new string[]
+            {
+                "会话数与分页"
+            });
+
+            Grid footer = new Grid { Margin = new Thickness(0, 10, 0, 0) };
+            footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            settingsNote = new TextBlock
+            {
+                Text = "标题、状态配色与操作按钮始终显示",
+                FontFamily = UiFont,
+                FontSize = 10,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(2, 0, 10, 0),
+            };
+            Grid.SetColumn(settingsNote, 0);
+            footer.Children.Add(settingsNote);
+
+            settingsResetButton = new Button
+            {
+                Content = "恢复默认",
+                FontFamily = UiFont,
+                FontSize = 11,
+                MinWidth = 82,
+                Height = 28,
+                Padding = new Thickness(0),
+                BorderThickness = new Thickness(1),
+                Cursor = Cursors.Hand,
+                Focusable = true,
+                Template = CreateSettingsResetTemplate(),
+            };
+            settingsResetButton.Click += delegate { ResetDisplayOptions(); };
+            settingsResetButton.MouseEnter += delegate
+            {
+                settingsResetHover = true;
+                UpdateSettingsResetVisual();
+            };
+            settingsResetButton.MouseLeave += delegate
+            {
+                settingsResetHover = false;
+                UpdateSettingsResetVisual();
+            };
+            Grid.SetColumn(settingsResetButton, 1);
+            footer.Children.Add(settingsResetButton);
+            panel.Children.Add(footer);
+
+            settingsSurface.Child = panel;
+            settingsWindow.Content = settingsSurface;
+            settingsWindow.PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == Key.Escape)
+                {
+                    e.Handled = true;
+                    CloseSettingsWindow();
+                }
+            };
+            settingsWindow.Closing += delegate(object s, System.ComponentModel.CancelEventArgs e)
+            {
+                if (exiting) return;
+                e.Cancel = true;
+                CloseSettingsWindow("window-closing");
+            };
+
+            writingSettingsChecks = true;
+            UpdateSettingsChecksFromOptions();
+            writingSettingsChecks = false;
+            UpdateSettingsWindowTheme();
+        }
+
+        private bool writingSettingsChecks;
+
+        private void AddSettingsGroup(StackPanel panel, string heading, string[] labels)
+        {
+            TextBlock header = new TextBlock
+            {
+                Text = heading,
+                FontFamily = UiFont,
+                FontSize = 10,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(2, 7, 0, 3),
+            };
+            settingsGroupLabels.Add(header);
+            panel.Children.Add(header);
+            foreach (string label in labels)
+            {
+                CheckBox check = new CheckBox
+                {
+                    Content = label,
+                    FontFamily = UiFont,
+                    FontSize = 12,
+                    Height = 27,
+                    Padding = new Thickness(0),
+                    Background = Brushes.Transparent,
+                    Cursor = Cursors.Hand,
+                    Focusable = true,
+                    Margin = new Thickness(0, 1, 0, 1),
+                };
+                check.Checked += SettingsCheckChanged;
+                check.Unchecked += SettingsCheckChanged;
+                check.MouseEnter += delegate
+                {
+                    if (palette == null) return;
+                    check.Background = Solid(activeDark ? C(0x14FFFFFF) : C(0x0A0F172A));
+                };
+                check.MouseLeave += delegate { check.Background = Brushes.Transparent; };
+                settingsChecks.Add(check);
+                panel.Children.Add(check);
+            }
+        }
+
+        private static ControlTemplate CreateSettingsCheckTemplate(bool dark)
+        {
+            ControlTemplate template = new ControlTemplate(typeof(CheckBox));
+            FrameworkElementFactory row = new FrameworkElementFactory(typeof(Border));
+            row.Name = "SettingsCheckRow";
+            row.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+            row.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
+            row.SetValue(Border.PaddingProperty, new Thickness(8, 5, 8, 5));
+
+            FrameworkElementFactory layout = new FrameworkElementFactory(typeof(DockPanel));
+            layout.SetValue(DockPanel.LastChildFillProperty, true);
+
+            FrameworkElementFactory box = new FrameworkElementFactory(typeof(Border));
+            box.Name = "SettingsCheckBox";
+            box.SetValue(FrameworkElement.WidthProperty, 16.0);
+            box.SetValue(FrameworkElement.HeightProperty, 16.0);
+            box.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
+            box.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+            box.SetValue(Border.BackgroundProperty, Solid(dark ? C(0x16FFFFFF) : C(0x080F172A)));
+            box.SetValue(Border.BorderBrushProperty, Solid(dark ? C(0x708FA2B8) : C(0x8894A3B8)));
+            box.SetValue(DockPanel.DockProperty, Dock.Left);
+            box.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+
+            FrameworkElementFactory tick = new FrameworkElementFactory(typeof(WpfPath));
+            tick.Name = "SettingsCheckTick";
+            tick.SetValue(WpfPath.DataProperty, Geometry.Parse("M 2.8,8.1 L 6.2,11.3 L 12.1,4.6"));
+            tick.SetValue(WpfPath.StrokeProperty, Solid(C(0xFFFFFFFF)));
+            tick.SetValue(WpfPath.StrokeThicknessProperty, 1.65);
+            tick.SetValue(WpfPath.StrokeStartLineCapProperty, PenLineCap.Round);
+            tick.SetValue(WpfPath.StrokeEndLineCapProperty, PenLineCap.Round);
+            tick.SetValue(WpfPath.StrokeLineJoinProperty, PenLineJoin.Round);
+            tick.SetValue(FrameworkElement.WidthProperty, 12.0);
+            tick.SetValue(FrameworkElement.HeightProperty, 12.0);
+            tick.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            tick.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            tick.SetValue(UIElement.VisibilityProperty, Visibility.Collapsed);
+            box.AppendChild(tick);
+            layout.AppendChild(box);
+
+            FrameworkElementFactory label = new FrameworkElementFactory(typeof(ContentPresenter));
+            label.SetValue(FrameworkElement.MarginProperty, new Thickness(8, 0, 0, 0));
+            label.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            label.SetValue(TextElement.ForegroundProperty, new TemplateBindingExtension(Control.ForegroundProperty));
+            layout.AppendChild(label);
+            row.AppendChild(layout);
+            template.VisualTree = row;
+
+            Color accent = dark ? C(0xFF60A5FA) : C(0xFF2563EB);
+            Trigger selected = new Trigger();
+            selected.Property = ToggleButton.IsCheckedProperty;
+            selected.Value = true;
+            selected.Setters.Add(new Setter(Border.BackgroundProperty, Solid(accent), "SettingsCheckBox"));
+            selected.Setters.Add(new Setter(Border.BorderBrushProperty, Solid(accent), "SettingsCheckBox"));
+            selected.Setters.Add(new Setter(UIElement.VisibilityProperty, Visibility.Visible, "SettingsCheckTick"));
+            template.Triggers.Add(selected);
+            return template;
+        }
+
+        private static ControlTemplate CreateSettingsResetTemplate()
+        {
+            ControlTemplate template = new ControlTemplate(typeof(Button));
+            FrameworkElementFactory border = new FrameworkElementFactory(typeof(Border));
+            border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+            border.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+            border.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+            border.SetValue(Border.CornerRadiusProperty, new CornerRadius(7));
+            FrameworkElementFactory content = new FrameworkElementFactory(typeof(ContentPresenter));
+            content.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+            content.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+            content.SetValue(FrameworkElement.MarginProperty, new Thickness(10, 0, 10, 0));
+            border.AppendChild(content);
+            template.VisualTree = border;
+            return template;
+        }
+
+        private void UpdateSettingsWindowTheme()
+        {
+            if (settingsWindow == null || settingsSurface == null || palette == null) return;
+            settingsSurface.Background = Grad3(
+                activeDark ? C(0xFF18273F) : C(0xFFFDFEFF),
+                activeDark ? C(0xFF101A2B) : C(0xFFF6F9FD),
+                activeDark ? C(0xFF0C1320) : C(0xFFEAF1FA),
+                new Point(0.05, 0.0),
+                new Point(0.95, 1.0));
+            settingsSurface.BorderBrush = Solid(activeDark ? C(0x4DFFFFFF) : C(0xFFC7D3E2));
+            settingsTitle.Foreground = Solid(palette.TitlePrimary);
+            settingsNote.Foreground = Solid(palette.ReadMeta);
+            foreach (TextBlock header in settingsGroupLabels) header.Foreground = Solid(palette.PageText);
+            foreach (CheckBox check in settingsChecks)
+            {
+                check.Foreground = Solid(palette.TitlePrimary);
+                check.Background = Brushes.Transparent;
+                check.Template = CreateSettingsCheckTemplate(activeDark);
+            }
+            UpdateSettingsResetVisual();
+        }
+
+        private void UpdateSettingsResetVisual()
+        {
+            if (settingsResetButton == null || palette == null) return;
+            settingsResetButton.Foreground = Solid(palette.TitlePrimary);
+            settingsResetButton.Background = Solid(settingsResetHover
+                ? (activeDark ? C(0x26FFFFFF) : C(0x1A0F172A))
+                : (activeDark ? C(0x14FFFFFF) : C(0x0F0F172A)));
+            settingsResetButton.BorderBrush = Solid(settingsResetHover
+                ? palette.Meta
+                : (activeDark ? C(0x26FFFFFF) : C(0x240F172A)));
+        }
+
+        private static bool Checked(CheckBox check)
+        {
+            return check.IsChecked == true;
+        }
+
+        private void UpdateSettingsChecksFromOptions()
+        {
+            if (settingsChecks.Count != 9) return;
+            settingsChecks[0].IsChecked = showStatus;
+            settingsChecks[1].IsChecked = showTool;
+            settingsChecks[2].IsChecked = showTurn;
+            settingsChecks[3].IsChecked = showElapsed;
+            settingsChecks[4].IsChecked = showSubagents;
+            settingsChecks[5].IsChecked = showJobs;
+            settingsChecks[6].IsChecked = showTodo;
+            settingsChecks[7].IsChecked = showMiniOthers;
+            settingsChecks[8].IsChecked = showFooterStats;
+        }
+
+        private void ReadSettingsChecksFromOptions()
+        {
+            if (settingsChecks.Count != 9) return;
+            showStatus = Checked(settingsChecks[0]);
+            showTool = Checked(settingsChecks[1]);
+            showTurn = Checked(settingsChecks[2]);
+            showElapsed = Checked(settingsChecks[3]);
+            showSubagents = Checked(settingsChecks[4]);
+            showJobs = Checked(settingsChecks[5]);
+            showTodo = Checked(settingsChecks[6]);
+            showMiniOthers = Checked(settingsChecks[7]);
+            showFooterStats = Checked(settingsChecks[8]);
+        }
+
+        private void SettingsCheckChanged(object sender, RoutedEventArgs e)
+        {
+            if (writingSettingsChecks || updatingSettingsUi) return;
+            ReadSettingsChecksFromOptions();
+            PersistState();
+            Render();
+        }
+
+        private void ResetDisplayOptions()
+        {
+            updatingSettingsUi = true;
+            showStatus = true;
+            showTool = true;
+            showTurn = true;
+            showElapsed = true;
+            showSubagents = true;
+            showJobs = true;
+            showTodo = true;
+            showMiniOthers = true;
+            showFooterStats = true;
+            UpdateSettingsChecksFromOptions();
+            updatingSettingsUi = false;
+            PersistState();
+            Render();
+        }
+
+        private void ToggleSettingsWindow()
+        {
+            if (settingsOpen)
+            {
+                CloseSettingsWindow("gear");
+            }
+            else if (!miniMode)
+            {
+                OpenSettingsWindow();
+            }
+            UpdateSettingsButtonVisual();
+        }
+
+        private void OpenSettingsWindow()
+        {
+            if (settingsOpen || settingsWindow == null) return;
+            settingsOpen = true;
+            settingsPointerWasDown = false;
+            settingsEscapeWasDown = (GetAsyncKeyState(0x1B) & 0x8000) != 0;
+            UpdateSettingsWindowTheme();
+            settingsWindow.Left = Left + CurrentWidth + SettingsWindowGap;
+            settingsWindow.Top = Top;
+            settingsWindow.Show();
+            settingsWindow.UpdateLayout();
+            PositionSettingsWindow();
+            settingsWindow.Activate();
+            settingsWindow.Focus();
+            settingsDismissTimer.Start();
+            Diag.Log("settings open");
+            UpdateSettingsButtonVisual();
+        }
+
+        private void CloseSettingsWindow(string reason)
+        {
+            if (!settingsOpen)
+            {
+                return;
+            }
+            settingsOpen = false;
+            settingsDismissTimer.Stop();
+            Diag.Log("settings close " + (reason ?? ""));
+            if (settingsWindow != null && settingsWindow.IsVisible) settingsWindow.Hide();
+            UpdateSettingsButtonVisual();
+        }
+
+        private void CloseSettingsWindow()
+        {
+            CloseSettingsWindow("unspecified");
+        }
+
+        private void PositionSettingsWindow()
+        {
+            if (!settingsOpen || settingsWindow == null) return;
+            Rect area = SystemParameters.WorkArea;
+            double width = settingsWindow.ActualWidth > 0 ? settingsWindow.ActualWidth : SettingsWindowWidth;
+            double height = settingsWindow.ActualHeight > 0 ? settingsWindow.ActualHeight : 420.0;
+            double gap = SettingsWindowGap;
+            double rightLeft = Left + CurrentWidth + gap;
+            double leftLeft = Left - width - gap;
+            bool fitsRight = rightLeft >= area.Left && rightLeft + width <= area.Right;
+            bool fitsLeft = leftLeft >= area.Left && leftLeft + width <= area.Right;
+            double x;
+            if (fitsRight) x = rightLeft;
+            else if (fitsLeft) x = leftLeft;
+            else
+            {
+                double rightSpace = area.Right - (Left + CurrentWidth);
+                double leftSpace = Left - area.Left;
+                x = rightSpace >= leftSpace ? rightLeft : leftLeft;
+            }
+            double maxLeft = Math.Max(area.Left, area.Right - width);
+            double maxTop = Math.Max(area.Top, area.Bottom - height);
+            settingsWindow.Left = Clamp(x, area.Left, maxLeft);
+            settingsWindow.Top = Clamp(Top, area.Top, maxTop);
+        }
+
+        private void CheckSettingsOutsideClick()
+        {
+            if (!settingsOpen || settingsWindow == null) return;
+            bool escapeDown = (GetAsyncKeyState(0x1B) & 0x8000) != 0;
+            if (escapeDown && !settingsEscapeWasDown)
+            {
+                CloseSettingsWindow("escape");
+                return;
+            }
+            settingsEscapeWasDown = escapeDown;
+            bool down = (GetAsyncKeyState(0x01) & 0x8000) != 0 || (GetAsyncKeyState(0x02) & 0x8000) != 0;
+            if (!down)
+            {
+                settingsPointerWasDown = false;
+                return;
+            }
+            if (settingsPointerWasDown) return;
+            settingsPointerWasDown = true;
+
+            NativePoint cursor;
+            if (!GetCursorPos(out cursor)) return;
+            try
+            {
+                Point panelPoint = settingsWindow.PointFromScreen(new Point(cursor.X, cursor.Y));
+                if (panelPoint.X >= 0 && panelPoint.Y >= 0
+                    && panelPoint.X <= settingsWindow.ActualWidth
+                    && panelPoint.Y <= settingsWindow.ActualHeight)
+                    return;
+
+                Point overlayPoint = PointFromScreen(new Point(cursor.X, cursor.Y));
+                if (!clickThrough && IsPointInVisibleBody(overlayPoint)
+                    && (IsPointInToggle(overlayPoint) || IsPointInTheme(overlayPoint) || IsPointInSettings(overlayPoint)))
+                    return;
+            }
+            catch
+            {
+            }
+            CloseSettingsWindow("outside-click");
         }
 
         private double MeasureContentHeight()
@@ -1012,6 +1653,8 @@ namespace DshTaskProgress
             double oldHeight = cardHeight;
             miniMode = !miniMode;
             toggleHover = false;
+            pressingSettings = false;
+            settingsHover = false;
             UpdateModeVisibility();
             EnsureSystemThemeFresh();
 
@@ -1069,6 +1712,7 @@ namespace DshTaskProgress
             FadeIn(miniMode ? (UIElement)miniPanel : content);
             UpdateModeButtonVisual();
             UpdateThemeButtonVisual();
+            UpdateSettingsButtonVisual();
             PersistState();
             Diag.Log(string.Format("mode {0} rect={1:0.##}x{2:0.##} at ({3:0.##},{4:0.##})",
                 miniMode ? "mini" : "full", newWidth, newHeight, newLeft, newTop));
@@ -1091,6 +1735,7 @@ namespace DshTaskProgress
             Left = newLeft;
             Top = newTop;
             ApplyChromeShape();
+            if (settingsOpen) PositionSettingsWindow();
         }
 
         private void ApplyLayout(int visibleRows, bool hasPage)
@@ -1400,7 +2045,7 @@ namespace DshTaskProgress
                 miniView.SetStyle(palette, bestKind);
             string title = Str(rows[best], "title");
             if (string.IsNullOrEmpty(title)) title = "未命名会话";
-            miniView.UpdateContent(title, MiniStatusText(rows[best], bestKind), rows.Count - 1);
+            miniView.UpdateContent(title, MiniStatusText(rows[best], bestKind), showMiniOthers ? rows.Count - 1 : 0);
             ApplyLayout(1, false);
         }
 
@@ -1524,9 +2169,11 @@ namespace DshTaskProgress
             }
 
             pageText.Visibility = Visibility.Visible;
-            pageText.Text = pages > 1
-                ? string.Format("{0} / {1}  ·  {2} 个会话", carouselPage + 1, pages, rows.Count)
-                : string.Format("{0} 个会话", rows.Count);
+            pageText.Text = showFooterStats
+                ? (pages > 1
+                    ? string.Format("{0} / {1}  ·  {2} 个会话", carouselPage + 1, pages, rows.Count)
+                    : string.Format("{0} 个会话", rows.Count))
+                : "";
             if (applyLayout) ApplyLayout(perPage, pages > 1);
         }
 
@@ -1556,37 +2203,45 @@ namespace DshTaskProgress
             long jobs = Num(row, "jobs");
             string elapsed = (isRunning || isWaiting) && started > 0 && now > started ? FormatElapsed(now - started) : "";
             var parts = new List<string>();
-            if (isWaiting)
+            if (showStatus)
             {
-                // An approval and a question both park the turn on the human, but
-                // they read differently: one needs a permit, the other an answer.
-                string approvalTool = Str(row, "approvalTool");
-                string waitKind = Str(row, "waitKind");
-                string waitLabel = waitKind == "question" ? "等待回答" : "等待审批";
-                parts.Add(string.IsNullOrEmpty(approvalTool) ? waitLabel : waitLabel + " " + approvalTool);
+                if (isWaiting)
+                {
+                    // An approval and a question both park the turn on the human, but
+                    // they read differently: one needs a permit, the other an answer.
+                    string approvalTool = Str(row, "approvalTool");
+                    string waitKind = Str(row, "waitKind");
+                    string waitLabel = waitKind == "question" ? "等待回答" : "等待审批";
+                    parts.Add(showTool && !string.IsNullOrEmpty(approvalTool)
+                        ? waitLabel + " " + approvalTool
+                        : waitLabel);
+                }
+                else
+                {
+                    parts.Add(isRunning
+                        ? (showTool && !string.IsNullOrEmpty(tool) ? "执行 " + tool : "执行中")
+                        : (isError ? "失败" : (status == "done" ? "已完成" : "空闲")));
+                }
             }
-            else
-            {
-                parts.Add(isRunning
-                    ? (string.IsNullOrEmpty(tool) ? "执行中" : "执行 " + tool)
-                    : (isError ? "失败" : (status == "done" ? "已完成" : "空闲")));
-            }
-            if ((isRunning || isWaiting) && turn > 0) parts.Add("turn " + turn);
-            if (elapsed.Length > 0) parts.Add(elapsed);
+            if (showTurn && (isRunning || isWaiting) && turn > 0) parts.Add("turn " + turn);
+            if (showElapsed && elapsed.Length > 0) parts.Add(elapsed);
             long subs = Num(row, "subagents");
             long subsActive = Num(row, "subagentsActive");
-            if (subs > 0)
+            if (showSubagents && subs > 0)
             {
                 parts.Add(subsActive > 0
                     ? string.Format("子代理 {0} 次 · 并发 {1}", subs, subsActive)
                     : string.Format("子代理 {0} 次", subs));
             }
-            if (jobs > 0) parts.Add(string.Format("后台任务 {0} 个", jobs));
+            if (showJobs && jobs > 0) parts.Add(string.Format("后台任务 {0} 个", jobs));
 
             if (!view.HasStyle || view.Kind != kind || !ReferenceEquals(view.CurrentPalette, p))
                 view.SetStyle(p, kind);
             view.UpdateContent(title, string.Join(" · ", parts.ToArray()));
-            view.UpdateProgress(Num(row, "todoDone"), Num(row, "todoTotal"), animate);
+            view.UpdateProgress(
+                showTodo ? Num(row, "todoDone") : 0,
+                showTodo ? Num(row, "todoTotal") : 0,
+                animate);
         }
 
         private static RowStateKind KindOf(Dictionary<string, object> row)
@@ -1617,19 +2272,20 @@ namespace DshTaskProgress
             }
         }
 
-        private static string MiniStatusText(Dictionary<string, object> row, RowStateKind kind)
+        private string MiniStatusText(Dictionary<string, object> row, RowStateKind kind)
         {
+            if (!showStatus) return "";
             if (kind == RowStateKind.Waiting)
             {
                 string approvalTool = Str(row, "approvalTool");
                 string waitKind = Str(row, "waitKind");
                 string waitLabel = waitKind == "question" ? "等待回答" : "等待审批";
-                return string.IsNullOrEmpty(approvalTool) ? waitLabel : waitLabel + " " + approvalTool;
+                return showTool && !string.IsNullOrEmpty(approvalTool) ? waitLabel + " " + approvalTool : waitLabel;
             }
             if (kind == RowStateKind.Running)
             {
                 string tool = Str(row, "tool");
-                return string.IsNullOrEmpty(tool) ? "执行中" : "执行 " + tool;
+                return showTool && !string.IsNullOrEmpty(tool) ? "执行 " + tool : "执行中";
             }
             if (kind == RowStateKind.Error) return "失败";
             if (kind == RowStateKind.UnreadDone) return "已完成";
@@ -1767,6 +2423,7 @@ namespace DshTaskProgress
                 meta.Text = metaText;
                 meta.Visibility = string.IsNullOrEmpty(metaText) ? Visibility.Collapsed : Visibility.Visible;
                 plus.Text = otherCount > 0 ? string.Format(CultureInfo.InvariantCulture, "+{0}", otherCount) : "";
+                plus.Visibility = otherCount > 0 ? Visibility.Visible : Visibility.Collapsed;
             }
         }
 
@@ -1917,6 +2574,7 @@ namespace DshTaskProgress
             {
                 title.Text = titleText;
                 meta.Text = metaText;
+                meta.Visibility = string.IsNullOrEmpty(metaText) ? Visibility.Collapsed : Visibility.Visible;
             }
 
             public void UpdateProgress(long done, long total, bool animate)
@@ -1981,6 +2639,22 @@ namespace DshTaskProgress
                 string theme = Str(state, "theme");
                 if (theme == "dark" || theme == "light" || theme == "system") themePreference = theme;
                 if (state.TryGetValue("clickThrough", out value) && value is bool) clickThrough = (bool)value;
+                if (state.TryGetValue("elements", out value))
+                {
+                    var elements = value as Dictionary<string, object>;
+                    if (elements != null)
+                    {
+                        if (elements.TryGetValue("status", out value) && value is bool) showStatus = (bool)value;
+                        if (elements.TryGetValue("tool", out value) && value is bool) showTool = (bool)value;
+                        if (elements.TryGetValue("turn", out value) && value is bool) showTurn = (bool)value;
+                        if (elements.TryGetValue("elapsed", out value) && value is bool) showElapsed = (bool)value;
+                        if (elements.TryGetValue("subagents", out value) && value is bool) showSubagents = (bool)value;
+                        if (elements.TryGetValue("jobs", out value) && value is bool) showJobs = (bool)value;
+                        if (elements.TryGetValue("todo", out value) && value is bool) showTodo = (bool)value;
+                        if (elements.TryGetValue("miniOthers", out value) && value is bool) showMiniOthers = (bool)value;
+                        if (elements.TryGetValue("footerStats", out value) && value is bool) showFooterStats = (bool)value;
+                    }
+                }
 
                 long version = 1;
                 if (state.TryGetValue("version", out value) && value != null) long.TryParse(Convert.ToString(value), out version);
@@ -2032,6 +2706,20 @@ namespace DshTaskProgress
                     { "clickThrough", clickThrough },
                     { "theme", themePreference },
                     { "displayMode", miniMode ? "mini" : "full" },
+                    {
+                        "elements", new Dictionary<string, object>
+                        {
+                            { "status", showStatus },
+                            { "tool", showTool },
+                            { "turn", showTurn },
+                            { "elapsed", showElapsed },
+                            { "subagents", showSubagents },
+                            { "jobs", showJobs },
+                            { "todo", showTodo },
+                            { "miniOthers", showMiniOthers },
+                            { "footerStats", showFooterStats },
+                        }
+                    },
                 };
                 var serializer = new JavaScriptSerializer();
                 File.WriteAllText(statePath, serializer.Serialize(state));
