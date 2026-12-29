@@ -221,8 +221,8 @@ namespace DshTaskProgress
         private static readonly TimeSpan ProgressDuration = TimeSpan.FromMilliseconds(180);
         private static readonly TimeSpan PageFadeDuration = TimeSpan.FromMilliseconds(150);
         private static readonly FontFamily UiFont = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI");
-        private static readonly Geometry UpChevron = Geometry.Parse("M 0,5 L 4.5,0.5 L 9,5");
-        private static readonly Geometry DownChevron = Geometry.Parse("M 0,0.5 L 4.5,5 L 9,0.5");
+        private static readonly Geometry UpChevron = Geometry.Parse("M 7.5,14.5 L 12,9.5 L 16.5,14.5");
+        private static readonly Geometry DownChevron = Geometry.Parse("M 7.5,9.5 L 12,14.5 L 16.5,9.5");
         private static readonly Geometry SunGeometry = CreateSunGeometry();
         private static readonly Geometry MoonGeometry = Geometry.Parse("M 12,3 A 6,6 0 0 0 21,12 A 9,9 0 1 1 12,3 Z");
         private static readonly Geometry GearGeometry = CreateGearGeometry();
@@ -678,6 +678,9 @@ namespace DshTaskProgress
             modeChevron = new WpfPath
             {
                 Data = miniMode ? DownChevron : UpChevron,
+                Width = ControlButtonSize,
+                Height = ControlButtonSize,
+                Stretch = Stretch.None,
                 StrokeThickness = 1.6,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
@@ -716,6 +719,9 @@ namespace DshTaskProgress
             themeGlyph = new WpfPath
             {
                 Data = MoonGeometry,
+                Width = ControlButtonSize,
+                Height = ControlButtonSize,
+                Stretch = Stretch.None,
                 StrokeThickness = 1.5,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
@@ -754,6 +760,9 @@ namespace DshTaskProgress
             settingsGlyph = new WpfPath
             {
                 Data = GearGeometry,
+                Width = ControlButtonSize,
+                Height = ControlButtonSize,
+                Stretch = Stretch.None,
                 StrokeThickness = 1.5,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
