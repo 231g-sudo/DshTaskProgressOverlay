@@ -140,6 +140,8 @@ namespace DshTaskProgress
         public Color WaitingBorder;
         public Color WaitingTitle;
         public Color WaitingAccent;
+        public Color RunningBg;
+        public Color RunningBorder;
         public Color ErrorBg;
         public Color ErrorBorder;
         public Color ErrorTitle;
@@ -159,6 +161,35 @@ namespace DshTaskProgress
         public Color Track;
         public Color ReadTrack;
         public Color PageText;
+    }
+
+    // Real acrylic blur supplied by the desktop compositor. The WPF content is
+    // painted transparently over this material; if Windows cannot supply it,
+    // the existing opaque palette is used instead.
+    // The system's Acrylic material is a rectangle on a layered WPF window:
+    // neither DWM rounding nor a native window region clips that material.
+    // Keep the approved opaque, rounded appearance rather than leaking its
+    // compositor corners outside the visible capsule.
+    internal static class WindowGlass
+    {
+        public static bool IsAvailable()
+        {
+            return false;
+        }
+
+        public static bool Enable(Window window, Color tint, double radius)
+        {
+            return false;
+        }
+
+        public static void Disable(Window window)
+        {
+        }
+
+        public static bool ApplyRoundedRegion(Window window, double radius)
+        {
+            return false;
+        }
     }
 
     internal sealed class OverlayWindow : Window
@@ -220,7 +251,10 @@ namespace DshTaskProgress
         private const long InactivityThresholdMs = 30000;
         private static readonly TimeSpan ProgressDuration = TimeSpan.FromMilliseconds(180);
         private static readonly TimeSpan PageFadeDuration = TimeSpan.FromMilliseconds(150);
-        private static readonly FontFamily UiFont = new FontFamily("Segoe UI Variable Text, Microsoft YaHei UI");
+        private static readonly TimeSpan PressDownDuration = TimeSpan.FromMilliseconds(100);
+        private static readonly TimeSpan PressUpDuration = TimeSpan.FromMilliseconds(170);
+        private const double PressedScale = 0.95;
+        private static readonly FontFamily UiFont = new FontFamily("SF Pro Text, Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI, sans-serif");
         private static readonly Geometry UpChevron = Geometry.Parse("M 7.5,14.5 L 12,9.5 L 16.5,14.5");
         private static readonly Geometry DownChevron = Geometry.Parse("M 7.5,9.5 L 12,14.5 L 16.5,9.5");
         private static readonly Geometry SunGeometry = CreateSunGeometry();
@@ -273,6 +307,16 @@ namespace DshTaskProgress
         private bool updatingSettingsUi;
         private readonly List<TextBlock> settingsGroupLabels = new List<TextBlock>();
         private readonly List<CheckBox> settingsChecks = new List<CheckBox>();
+        private bool glassActive;
+        private bool sourceReady;
+        private string lastGlassReason = "";
+        private DateTime nextGlassCheck = DateTime.MinValue;
+        private ScaleTransform modePressScale;
+        private ScaleTransform themePressScale;
+        private ScaleTransform settingsPressScale;
+        private bool modePressApplied;
+        private bool themePressApplied;
+        private bool settingsPressApplied;
         private bool showStatus = true;
         private bool showTool = true;
         private bool showTurn = true;
@@ -339,7 +383,7 @@ namespace DshTaskProgress
             // Placement is resolved against the first measured card height below.
             RestoreState();
             activeDark = ResolveDarkPreference();
-            palette = activeDark ? BuildDarkPalette() : BuildLightPalette();
+            palette = activeDark ? BuildDarkPalette(false) : BuildLightPalette(false);
 
             BuildUi();
             BuildSettingsWindow();
@@ -352,6 +396,10 @@ namespace DshTaskProgress
             IsVisibleChanged += delegate
             {
                 if (!IsVisible && settingsOpen) CloseSettingsWindow();
+            };
+            SizeChanged += delegate
+            {
+                if (glassActive && sourceReady) WindowGlass.ApplyRoundedRegion(this, CurrentRadius);
             };
 
             uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
@@ -407,7 +455,7 @@ namespace DshTaskProgress
             bool dark = !ReadSystemUsesLightTheme();
             if (dark == activeDark) return;
             activeDark = dark;
-            palette = dark ? BuildDarkPalette() : BuildLightPalette();
+            RebuildPalette();
             ApplyTheme();
         }
 
@@ -417,7 +465,7 @@ namespace DshTaskProgress
             nextThemeCheck = DateTime.UtcNow.AddSeconds(1.0);
             bool dark = ResolveDarkPreference();
             activeDark = dark;
-            palette = dark ? BuildDarkPalette() : BuildLightPalette();
+            RebuildPalette();
             ApplyTheme();
             UpdateThemeMenuChecks();
             if (snapshot != null) Render();
@@ -427,6 +475,11 @@ namespace DshTaskProgress
         private void ToggleTheme()
         {
             SetThemePreference(activeDark ? "light" : "dark");
+        }
+
+        private void RebuildPalette()
+        {
+            palette = activeDark ? BuildDarkPalette(glassActive) : BuildLightPalette(glassActive);
         }
 
         private void UpdateThemeMenuChecks()
@@ -448,12 +501,13 @@ namespace DshTaskProgress
             UpdateThemeButtonVisual();
             UpdateSettingsButtonVisual();
             UpdateSettingsWindowTheme();
+            ApplyGlassAppearance();
         }
 
         private void ApplyThemeToChrome()
         {
             if (chrome == null || palette == null) return;
-            baseLayer.Background = BuildBaseBrush(palette);
+            baseLayer.Background = glassActive ? Brushes.Transparent : BuildBaseBrush(palette);
             sheenLayer.Background = BuildSheenBrush(palette);
             rimLayer.BorderBrush = BuildRimBrush(palette);
             pageText.Foreground = Solid(palette.PageText);
@@ -467,93 +521,137 @@ namespace DshTaskProgress
             placeholderText.Foreground = Solid(palette.ReadMeta);
         }
 
-        private static ThemePalette BuildDarkPalette()
+        private static ThemePalette BuildDarkPalette(bool glass = false)
         {
+            // Apple dark surfaces and typography. The existing row model is unchanged:
+            // running and unread titles stay neutral; state colour lives on the marker,
+            // tinted surfaces and progress fill exactly as before.
             ThemePalette p = new ThemePalette();
-            p.MarkerGlowOpacity = 0.58;
+            p.MarkerGlowOpacity = 0.0;
 
-            p.BaseTop = C(0xF017253C);
-            p.BaseMid = C(0xEE111B2D);
-            p.BaseBottom = C(0xEB0B111D);
-            p.SheenTop = C(0x2ACFE2FF);
-            p.SheenMid = C(0x0AFFFFFF);
-            p.SheenClear = C(0x00FFFFFF);
-            p.RimTop = C(0x66FFFFFF);
-            p.RimMid = C(0x2AFFFFFF);
-            p.RimBottom = C(0x14FFFFFF);
+            p.BaseTop = C(0xFF272729);
+            p.BaseMid = C(0xFF272729);
+            p.BaseBottom = C(0xFF272729);
+            p.SheenTop = C(0x00272729);
+            p.SheenMid = C(0x00272729);
+            p.SheenClear = C(0x00272729);
+            p.RimTop = C(0x24FFFFFF);
+            p.RimMid = C(0x24FFFFFF);
+            p.RimBottom = C(0x24FFFFFF);
 
-            p.NormalBg = C(0x0FFFFFFF);
-            p.NormalBorder = C(0x17FFFFFF);
-            p.ReadBg = C(0x08FFFFFF);
-            p.ReadBorder = C(0x0FFFFFFF);
-            p.WaitingBg = C(0x21F59E0B);
-            p.WaitingBorder = C(0x40F59E0B);
-            p.WaitingTitle = C(0xFFFDE68A);
-            p.WaitingAccent = C(0xFFFBBF24);
-            p.ErrorBg = C(0x1FF87171);
-            p.ErrorBorder = C(0x40F87171);
-            p.ErrorTitle = C(0xFFFECACA);
-            p.ErrorAccent = C(0xFFF87171);
-            p.UnreadBg = C(0x212DD4BF);
-            p.UnreadBorder = C(0x522DD4BF);
-            p.UnreadAccent = C(0xFF2DD4BF);
-            p.UnreadFraction = C(0xFF5EEAD4);
-            p.RunningAccent = C(0xFF4ADE80);
-            p.ReadAccent = C(0xFF71859C);
-            p.TitlePrimary = C(0xFFF1F5F9);
-            p.ReadTitle = C(0xFF98A8BC);
-            p.Meta = C(0xFF8FA2B8);
-            p.ReadMeta = C(0xFF73869C);
-            p.Fraction = C(0xFFAAB8CA);
-            p.ReadFraction = C(0xFF7F92A7);
-            p.Track = C(0x2A94A3B8);
-            p.ReadTrack = C(0x1F94A3B8);
-            p.PageText = C(0xFF788CA4);
+            p.NormalBg = C(0xFF2A2A2C);
+            p.NormalBorder = C(0x1AFFFFFF);
+            p.ReadBg = C(0xFF252527);
+            p.ReadBorder = C(0x14FFFFFF);
+            p.WaitingBg = C(0x24FFB340);
+            p.WaitingBorder = C(0x59FFB340);
+            p.WaitingTitle = C(0xFFFFB340);
+            p.WaitingAccent = C(0xFFFFB340);
+            p.ErrorBg = C(0x26FF938D);
+            p.ErrorBorder = C(0x59FF938D);
+            p.ErrorTitle = C(0xFFFF938D);
+            p.ErrorAccent = C(0xFFFF938D);
+            p.UnreadBg = C(0x2440C8E0);
+            p.UnreadBorder = C(0x5940C8E0);
+            p.UnreadAccent = C(0xFF40C8E0);
+            p.UnreadFraction = C(0xFF40C8E0);
+            p.RunningAccent = C(0xFF30DB5B);
+            p.RunningBg = C(0x2430DB5B);
+            p.RunningBorder = C(0x5930DB5B);
+            p.ReadAccent = C(0xFFCCCCCC);
+            p.TitlePrimary = C(0xFFFFFFFF);
+            p.ReadTitle = C(0xFFCCCCCC);
+            p.Meta = C(0xFFCCCCCC);
+            p.ReadMeta = C(0xFFCCCCCC);
+            p.Fraction = C(0xFFCCCCCC);
+            p.ReadFraction = C(0xFFCCCCCC);
+            p.Track = C(0x29FFFFFF);
+            p.ReadTrack = C(0x14FFFFFF);
+            p.PageText = C(0xFFCCCCCC);
+            if (glass)
+            {
+                // Acrylic supplies the blurred base. Row surfaces are translucent
+                // over it; dense colour-critical status rows stay nearly opaque.
+                p.BaseTop = C(0xD10A0A0B);
+                p.BaseMid = C(0xD10A0A0B);
+                p.BaseBottom = C(0xD10A0A0B);
+                p.NormalBg = C(0x8C2A2A2C);
+                p.NormalBorder = C(0x24FFFFFF);
+                p.ReadBg = C(0x8C252527);
+                p.ReadBorder = C(0x1CFFFFFF);
+                p.WaitingBg = C(0xC0453B2C);
+                p.ErrorBg = C(0xC0473738);
+                p.UnreadBg = C(0xC02B3D43);
+                p.RunningBg = C(0xC022452B);
+                p.RimTop = C(0x29FFFFFF);
+                p.RimMid = C(0x29FFFFFF);
+                p.RimBottom = C(0x29FFFFFF);
+            }
             return p;
         }
 
-        private static ThemePalette BuildLightPalette()
+        private static ThemePalette BuildLightPalette(bool glass = false)
         {
+            // Apple light surfaces. Soft status tints and flat markers keep the original
+            // waiting/running/error/unread/read hierarchy and the original neutral titles.
             ThemePalette p = new ThemePalette();
-            p.MarkerGlowOpacity = 0.28;
+            p.MarkerGlowOpacity = 0.0;
 
-            p.BaseTop = C(0xF7FAFCFF);
-            p.BaseMid = C(0xF5F3F7FD);
-            p.BaseBottom = C(0xF2E9F0FA);
-            p.SheenTop = C(0xD9FFFFFF);
-            p.SheenMid = C(0x26FFFFFF);
-            p.SheenClear = C(0x00FFFFFF);
-            p.RimTop = C(0xF2FFFFFF);
-            p.RimMid = C(0x8CB8C8DA);
-            p.RimBottom = C(0x66A5B8CE);
+            p.BaseTop = C(0xFFF5F5F7);
+            p.BaseMid = C(0xFFF5F5F7);
+            p.BaseBottom = C(0xFFF5F5F7);
+            p.SheenTop = C(0x00F5F5F7);
+            p.SheenMid = C(0x00F5F5F7);
+            p.SheenClear = C(0x00F5F5F7);
+            p.RimTop = C(0xFFE0E0E0);
+            p.RimMid = C(0xFFE0E0E0);
+            p.RimBottom = C(0xFFE0E0E0);
 
-            p.NormalBg = C(0xC7FFFFFF);
-            p.NormalBorder = C(0x80C7D3E2);
-            p.ReadBg = C(0x8CFFFFFF);
-            p.ReadBorder = C(0x66C7D3E2);
-            p.WaitingBg = C(0x26F59E0B);
-            p.WaitingBorder = C(0x66F59E0B);
-            p.WaitingTitle = C(0xFFB45309);
-            p.WaitingAccent = C(0xFFD97706);
-            p.ErrorBg = C(0x22F43F5E);
-            p.ErrorBorder = C(0x66F43F5E);
-            p.ErrorTitle = C(0xFFBE123C);
-            p.ErrorAccent = C(0xFFE11D48);
-            p.UnreadBg = C(0x2214B8A6);
-            p.UnreadBorder = C(0x6614B8A6);
-            p.UnreadAccent = C(0xFF0D9488);
-            p.UnreadFraction = C(0xFF0F766E);
-            p.RunningAccent = C(0xFF16A34A);
-            p.ReadAccent = C(0xFF94A3B8);
-            p.TitlePrimary = C(0xFF1E2B3F);
-            p.ReadTitle = C(0xFF66768B);
-            p.Meta = C(0xFF5F7188);
-            p.ReadMeta = C(0xFF8392A5);
-            p.Fraction = C(0xFF53667E);
-            p.ReadFraction = C(0xFF8191A5);
-            p.Track = C(0x2464748B);
-            p.ReadTrack = C(0x1A64748B);
-            p.PageText = C(0xFF7B8CA1);
+            p.NormalBg = C(0xFFFFFFFF);
+            p.NormalBorder = C(0xFFE0E0E0);
+            p.ReadBg = C(0xFFFAFAFC);
+            p.ReadBorder = C(0xFFF0F0F0);
+            p.WaitingBg = C(0x12C03000);
+            p.WaitingBorder = C(0x4DC03000);
+            p.WaitingTitle = C(0xFFC03000);
+            p.WaitingAccent = C(0xFFC03000);
+            p.ErrorBg = C(0x10D00014);
+            p.ErrorBorder = C(0x4DD00014);
+            p.ErrorTitle = C(0xFFD00014);
+            p.ErrorAccent = C(0xFFD00014);
+            p.UnreadBg = C(0x10006D9F);
+            p.UnreadBorder = C(0x4D006D9F);
+            p.UnreadAccent = C(0xFF006D9F);
+            p.UnreadFraction = C(0xFF006D9F);
+            p.RunningAccent = C(0xFF1B7832);
+            p.RunningBg = C(0x261B7832);
+            p.RunningBorder = C(0x4D1B7832);
+            p.ReadAccent = C(0xFF7A7A7A);
+            p.TitlePrimary = C(0xFF1D1D1F);
+            p.ReadTitle = C(0xFF333333);
+            p.Meta = C(0xFF333333);
+            p.ReadMeta = C(0xFF333333);
+            p.Fraction = C(0xFF333333);
+            p.ReadFraction = C(0xFF333333);
+            p.Track = C(0xFFD2D2D7);
+            p.ReadTrack = C(0xFFF0F0F0);
+            p.PageText = C(0xFF333333);
+            if (glass)
+            {
+                // Keep the light frosted base bright enough for coloured status
+                // titles. The neutral and read rows carry most of the glass.
+                p.BaseTop = C(0xD1F5F5F7);
+                p.BaseMid = C(0xD1F5F5F7);
+                p.BaseBottom = C(0xD1F5F5F7);
+                p.NormalBg = C(0x66FFFFFF);
+                p.NormalBorder = C(0xE6E0E0E0);
+                p.ReadBg = C(0x4DFAFAFC);
+                p.ReadBorder = C(0x99F0F0F0);
+                p.WaitingBg = C(0xF0F1E7E6);
+                p.ErrorBg = C(0xF0F3E6E9);
+                p.UnreadBg = C(0xF0E6ECF1);
+                p.RunningBg = C(0xF0D5E2D8);
+            }
             return p;
         }
 
@@ -681,6 +779,9 @@ namespace DshTaskProgress
                 Width = ControlButtonSize,
                 Height = ControlButtonSize,
                 Stretch = Stretch.None,
+                // Optical calibration for the three 24px tools: the simple
+                // chevron keeps its original stroke; dense sun/gear glyphs use a
+                // slightly finer stroke. Geometry, centres and hit slots stay untouched.
                 StrokeThickness = 1.6,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
@@ -693,12 +794,14 @@ namespace DshTaskProgress
             modeButton.Click += (s, e) =>
             {
                 pressingToggle = false;
+                AnimatePress(modeButton, modePressScale, ref modePressApplied, false);
                 ToggleDisplayMode();
                 UpdateToggleHover(Mouse.GetPosition(this));
             };
             modeButton.LostMouseCapture += (s, e) =>
             {
                 pressingToggle = false;
+                AnimatePress(modeButton, modePressScale, ref modePressApplied, false);
                 UpdateToggleHover(Mouse.GetPosition(this));
             };
             themeButton = new Button
@@ -722,7 +825,7 @@ namespace DshTaskProgress
                 Width = ControlButtonSize,
                 Height = ControlButtonSize,
                 Stretch = Stretch.None,
-                StrokeThickness = 1.5,
+                StrokeThickness = 1.45,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
                 StrokeLineJoin = PenLineJoin.Round,
@@ -734,12 +837,14 @@ namespace DshTaskProgress
             themeButton.Click += (s, e) =>
             {
                 pressingTheme = false;
+                AnimatePress(themeButton, themePressScale, ref themePressApplied, false);
                 ToggleTheme();
                 UpdateThemeHover(Mouse.GetPosition(this));
             };
             themeButton.LostMouseCapture += (s, e) =>
             {
                 pressingTheme = false;
+                AnimatePress(themeButton, themePressScale, ref themePressApplied, false);
                 UpdateThemeHover(Mouse.GetPosition(this));
             };
             settingsButton = new Button
@@ -763,7 +868,7 @@ namespace DshTaskProgress
                 Width = ControlButtonSize,
                 Height = ControlButtonSize,
                 Stretch = Stretch.None,
-                StrokeThickness = 1.5,
+                StrokeThickness = 1.4,
                 StrokeStartLineCap = PenLineCap.Round,
                 StrokeEndLineCap = PenLineCap.Round,
                 StrokeLineJoin = PenLineJoin.Round,
@@ -775,14 +880,19 @@ namespace DshTaskProgress
             settingsButton.Click += (s, e) =>
             {
                 pressingSettings = false;
+                AnimatePress(settingsButton, settingsPressScale, ref settingsPressApplied, false);
                 ToggleSettingsWindow();
                 UpdateSettingsHover(Mouse.GetPosition(this));
             };
             settingsButton.LostMouseCapture += (s, e) =>
             {
                 pressingSettings = false;
+                AnimatePress(settingsButton, settingsPressScale, ref settingsPressApplied, false);
                 UpdateSettingsHover(Mouse.GetPosition(this));
             };
+            modePressScale = PreparePressScale(modeButton);
+            themePressScale = PreparePressScale(themeButton);
+            settingsPressScale = PreparePressScale(settingsButton);
             root.Children.Add(modeButton);
             root.Children.Add(themeButton);
             root.Children.Add(settingsButton);
@@ -804,16 +914,19 @@ namespace DshTaskProgress
                 if (IsPointInToggle(p))
                 {
                     pressingToggle = true;
+                    AnimatePress(modeButton, modePressScale, ref modePressApplied, true);
                     return;
                 }
                 if (IsPointInTheme(p))
                 {
                     pressingTheme = true;
+                    AnimatePress(themeButton, themePressScale, ref themePressApplied, true);
                     return;
                 }
                 if (IsPointInSettings(p))
                 {
                     pressingSettings = true;
+                    AnimatePress(settingsButton, settingsPressScale, ref settingsPressApplied, true);
                     return;
                 }
                 if (settingsOpen) CloseSettingsWindow("body-press");
@@ -930,8 +1043,8 @@ namespace DshTaskProgress
                 ? palette.TitlePrimary
                 : (miniMode && !activeDark ? palette.ReadMeta : palette.Meta));
             modeButton.Background = toggleHover
-                ? Solid(activeDark ? C(0x26FFFFFF) : C(0x130F172A))
-                : (miniMode ? Brushes.Transparent : Solid(activeDark ? C(0x10FFFFFF) : C(0x0B0F172A)));
+                ? Solid(activeDark ? C(0x1FFFFFFF) : C(0xA3D2D2D7))
+                : (miniMode ? Brushes.Transparent : Solid(activeDark ? C(0x14FFFFFF) : C(0x5CD2D2D7)));
             System.Windows.Automation.AutomationProperties.SetName(modeButton, miniMode ? "展开为完整模式" : "收起为迷你模式");
             System.Windows.Automation.AutomationProperties.SetHelpText(modeButton, miniMode ? "向下展开" : "向上收起");
         }
@@ -948,8 +1061,8 @@ namespace DshTaskProgress
                 ? palette.TitlePrimary
                 : (miniMode && !activeDark ? palette.ReadMeta : palette.Meta));
             themeButton.Background = themeHover
-                ? Solid(activeDark ? C(0x26FFFFFF) : C(0x130F172A))
-                : (miniMode ? Brushes.Transparent : Solid(activeDark ? C(0x10FFFFFF) : C(0x0B0F172A)));
+                ? Solid(activeDark ? C(0x1FFFFFFF) : C(0xA3D2D2D7))
+                : (miniMode ? Brushes.Transparent : Solid(activeDark ? C(0x14FFFFFF) : C(0x5CD2D2D7)));
             System.Windows.Automation.AutomationProperties.SetName(themeButton, activeDark ? "切换到浅色模式" : "切换到深色模式");
             System.Windows.Automation.AutomationProperties.SetHelpText(themeButton, "切换深色 / 浅色主题");
         }
@@ -962,12 +1075,36 @@ namespace DshTaskProgress
                 ? palette.TitlePrimary
                 : palette.Meta);
             settingsButton.Background = (settingsHover || settingsOpen)
-                ? Solid(activeDark ? C(0x26FFFFFF) : C(0x130F172A))
-                : Solid(activeDark ? C(0x10FFFFFF) : C(0x0B0F172A));
+                ? Solid(activeDark ? C(0x1FFFFFFF) : C(0xA3D2D2D7))
+                : Solid(activeDark ? C(0x14FFFFFF) : C(0x5CD2D2D7));
             System.Windows.Automation.AutomationProperties.SetName(settingsButton, "显示要素设置");
             System.Windows.Automation.AutomationProperties.SetHelpText(
                 settingsButton,
                 settingsOpen ? "关闭显示要素设置" : "打开显示要素设置");
+        }
+
+        private static ScaleTransform PreparePressScale(Button button)
+        {
+            ScaleTransform scale = new ScaleTransform(1.0, 1.0);
+            button.RenderTransformOrigin = new Point(0.5, 0.5);
+            button.RenderTransform = scale;
+            return scale;
+        }
+
+        private static void AnimatePress(Button button, ScaleTransform scale, ref bool applied, bool pressed)
+        {
+            if (button == null || scale == null || applied == pressed) return;
+            applied = pressed;
+            double target = pressed ? PressedScale : 1.0;
+            Duration duration = new Duration(pressed ? PressDownDuration : PressUpDuration);
+            DoubleAnimation scaleX = new DoubleAnimation(target, duration);
+            DoubleAnimation scaleY = new DoubleAnimation(target, duration);
+            scaleX.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+            scaleY.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+            scaleX.FillBehavior = FillBehavior.HoldEnd;
+            scaleY.FillBehavior = FillBehavior.HoldEnd;
+            scale.BeginAnimation(ScaleTransform.ScaleXProperty, scaleX);
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, scaleY);
         }
 
         private static Geometry CreateSunGeometry()
@@ -1047,6 +1184,67 @@ namespace DshTaskProgress
             style |= WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
             SetWindowLong(handle, GWL_EXSTYLE, style);
             ApplyClickThrough();
+            sourceReady = true;
+            EnsureGlassFresh(true);
+        }
+
+        private void EnsureGlassFresh(bool force)
+        {
+            if (!sourceReady || exiting || palette == null) return;
+            DateTime now = DateTime.UtcNow;
+            if (!force && now < nextGlassCheck) return;
+            nextGlassCheck = now.AddSeconds(1.0);
+            bool available = WindowGlass.IsAvailable();
+            if (available == glassActive) return;
+            if (available)
+            {
+                ThemePalette target = activeDark ? BuildDarkPalette(true) : BuildLightPalette(true);
+                if (WindowGlass.Enable(this, target.BaseTop, CurrentRadius))
+                {
+                    glassActive = true;
+                    RebuildPalette();
+                    ApplyTheme();
+                    Diag.Log("glass on acrylic");
+                    lastGlassReason = "";
+                }
+                else if (lastGlassReason != "enable-failed")
+                {
+                    lastGlassReason = "enable-failed";
+                    Diag.Log("glass off enable-failed");
+                }
+            }
+            else
+            {
+                glassActive = false;
+                WindowGlass.Disable(this);
+                if (settingsWindow != null) WindowGlass.Disable(settingsWindow);
+                RebuildPalette();
+                ApplyTheme();
+                if (lastGlassReason != "system-unavailable")
+                {
+                    lastGlassReason = "system-unavailable";
+                    Diag.Log("glass off system-unavailable");
+                }
+            }
+        }
+
+        private static Color SettingsGlassTint(bool dark)
+        {
+            return dark ? C(0xE6000000) : C(0xE6FFFFFF);
+        }
+
+        private void ApplyGlassAppearance()
+        {
+            if (!glassActive || palette == null || exiting) return;
+            WindowGlass.Enable(this, palette.BaseTop, CurrentRadius);
+            if (settingsWindow != null)
+            {
+                IntPtr settingsHandle = new WindowInteropHelper(settingsWindow).Handle;
+                if (settingsHandle != IntPtr.Zero)
+                {
+                    WindowGlass.Enable(settingsWindow, SettingsGlassTint(activeDark), 16.0);
+                }
+            }
         }
 
         private void ApplyClickThrough()
@@ -1061,11 +1259,15 @@ namespace DshTaskProgress
                 style &= ~WS_EX_TRANSPARENT;
             SetWindowLong(handle, GWL_EXSTYLE, style);
             SetWindowPos(handle, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010);
+            if (glassActive) WindowGlass.ApplyRoundedRegion(this, CurrentRadius);
             if (clickThrough)
             {
                 pressingToggle = false;
                 pressingTheme = false;
                 pressingSettings = false;
+                AnimatePress(modeButton, modePressScale, ref modePressApplied, false);
+                AnimatePress(themeButton, themePressScale, ref themePressApplied, false);
+                AnimatePress(settingsButton, settingsPressScale, ref settingsPressApplied, false);
                 toggleHover = false;
                 themeHover = false;
                 settingsHover = false;
@@ -1138,9 +1340,9 @@ namespace DshTaskProgress
             {
                 g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
                 g.Clear(System.Drawing.Color.Transparent);
-                using (var brush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(59, 130, 246)))
+                using (var brush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(0, 102, 204)))
                     g.FillEllipse(brush, 1, 1, 14, 14);
-                using (var pen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(34, 211, 238), 2))
+                using (var pen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(255, 255, 255), 2))
                     g.DrawArc(pen, 3, 3, 10, 10, -90, 240);
             }
             return bitmap;
@@ -1180,6 +1382,10 @@ namespace DshTaskProgress
                 WindowStartupLocation = WindowStartupLocation.Manual,
                 UseLayoutRounding = true,
                 SnapsToDevicePixels = true,
+            };
+            settingsWindow.SizeChanged += delegate
+            {
+                if (glassActive && settingsWindow.IsVisible) WindowGlass.ApplyRoundedRegion(settingsWindow, 16.0);
             };
 
             settingsSurface = new Border
@@ -1322,7 +1528,7 @@ namespace DshTaskProgress
                 check.MouseEnter += delegate
                 {
                     if (palette == null) return;
-                    check.Background = Solid(activeDark ? C(0x14FFFFFF) : C(0x0A0F172A));
+                    check.Background = Solid(activeDark ? C(0x14FFFFFF) : C(0x0F1D1D1F));
                 };
                 check.MouseLeave += delegate { check.Background = Brushes.Transparent; };
                 settingsChecks.Add(check);
@@ -1348,8 +1554,8 @@ namespace DshTaskProgress
             box.SetValue(FrameworkElement.HeightProperty, 16.0);
             box.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
             box.SetValue(Border.BorderThicknessProperty, new Thickness(1));
-            box.SetValue(Border.BackgroundProperty, Solid(dark ? C(0x16FFFFFF) : C(0x080F172A)));
-            box.SetValue(Border.BorderBrushProperty, Solid(dark ? C(0x708FA2B8) : C(0x8894A3B8)));
+            box.SetValue(Border.BackgroundProperty, Solid(dark ? C(0x16FFFFFF) : C(0x0AD2D2D7)));
+            box.SetValue(Border.BorderBrushProperty, Solid(dark ? C(0xFFCCCCCC) : C(0xFF7A7A7A)));
             box.SetValue(DockPanel.DockProperty, Dock.Left);
             box.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
 
@@ -1377,7 +1583,7 @@ namespace DshTaskProgress
             row.AppendChild(layout);
             template.VisualTree = row;
 
-            Color accent = dark ? C(0xFF60A5FA) : C(0xFF2563EB);
+            Color accent = C(0xFF0066CC);
             Trigger selected = new Trigger();
             selected.Property = ToggleButton.IsCheckedProperty;
             selected.Value = true;
@@ -1408,13 +1614,8 @@ namespace DshTaskProgress
         private void UpdateSettingsWindowTheme()
         {
             if (settingsWindow == null || settingsSurface == null || palette == null) return;
-            settingsSurface.Background = Grad3(
-                activeDark ? C(0xFF18273F) : C(0xFFFDFEFF),
-                activeDark ? C(0xFF101A2B) : C(0xFFF6F9FD),
-                activeDark ? C(0xFF0C1320) : C(0xFFEAF1FA),
-                new Point(0.05, 0.0),
-                new Point(0.95, 1.0));
-            settingsSurface.BorderBrush = Solid(activeDark ? C(0x4DFFFFFF) : C(0xFFC7D3E2));
+            settingsSurface.Background = glassActive ? Brushes.Transparent : Solid(activeDark ? C(0xFF000000) : C(0xFFFFFFFF));
+            settingsSurface.BorderBrush = Solid(activeDark ? C(0x1FFFFFFF) : C(0xFFE0E0E0));
             settingsTitle.Foreground = Solid(palette.TitlePrimary);
             settingsNote.Foreground = Solid(palette.ReadMeta);
             foreach (TextBlock header in settingsGroupLabels) header.Foreground = Solid(palette.PageText);
@@ -1430,13 +1631,13 @@ namespace DshTaskProgress
         private void UpdateSettingsResetVisual()
         {
             if (settingsResetButton == null || palette == null) return;
-            settingsResetButton.Foreground = Solid(palette.TitlePrimary);
+            settingsResetButton.Foreground = Solid(activeDark ? C(0xFFFFFFFF) : C(0xFF1D1D1F));
             settingsResetButton.Background = Solid(settingsResetHover
-                ? (activeDark ? C(0x26FFFFFF) : C(0x1A0F172A))
-                : (activeDark ? C(0x14FFFFFF) : C(0x0F0F172A)));
+                ? (activeDark ? C(0xFF252527) : C(0xFFF0F0F0))
+                : (activeDark ? C(0xFF2A2A2C) : C(0xFFFAFAFC)));
             settingsResetButton.BorderBrush = Solid(settingsResetHover
-                ? palette.Meta
-                : (activeDark ? C(0x26FFFFFF) : C(0x240F172A)));
+                ? (activeDark ? C(0xFFCCCCCC) : C(0xFFE0E0E0))
+                : (activeDark ? C(0x29FFFFFF) : C(0xFFF0F0F0)));
         }
 
         private static bool Checked(CheckBox check)
@@ -1532,6 +1733,10 @@ namespace DshTaskProgress
             settingsWindow.Show();
             settingsWindow.UpdateLayout();
             PositionSettingsWindow();
+            if (glassActive)
+            {
+                WindowGlass.Enable(settingsWindow, SettingsGlassTint(activeDark), 16.0);
+            }
             settingsWindow.Activate();
             settingsWindow.Focus();
             settingsDismissTimer.Start();
@@ -1650,6 +1855,7 @@ namespace DshTaskProgress
             baseLayer.CornerRadius = corners;
             sheenLayer.CornerRadius = corners;
             rimLayer.CornerRadius = corners;
+            if (glassActive && sourceReady) WindowGlass.ApplyRoundedRegion(this, CurrentRadius);
         }
 
         private void UpdateModeVisibility()
@@ -1680,6 +1886,7 @@ namespace DshTaskProgress
             miniMode = !miniMode;
             toggleHover = false;
             pressingSettings = false;
+            AnimatePress(settingsButton, settingsPressScale, ref settingsPressApplied, false);
             settingsHover = false;
             UpdateModeVisibility();
             EnsureSystemThemeFresh();
@@ -2030,6 +2237,7 @@ namespace DshTaskProgress
         {
             if (exiting) return;
             EnsureSystemThemeFresh();
+            EnsureGlassFresh(false);
             if (miniMode)
             {
                 RenderMini();
@@ -2843,6 +3051,7 @@ namespace DshTaskProgress
             switch (kind)
             {
                 case RowStateKind.Waiting: return p.WaitingBg;
+                case RowStateKind.Running: return p.RunningBg;
                 case RowStateKind.Error: return p.ErrorBg;
                 case RowStateKind.UnreadDone: return p.UnreadBg;
                 case RowStateKind.ReadDone: return p.ReadBg;
@@ -2855,6 +3064,7 @@ namespace DshTaskProgress
             switch (kind)
             {
                 case RowStateKind.Waiting: return p.WaitingBorder;
+                case RowStateKind.Running: return p.RunningBorder;
                 case RowStateKind.Error: return p.ErrorBorder;
                 case RowStateKind.UnreadDone: return p.UnreadBorder;
                 case RowStateKind.ReadDone: return p.ReadBorder;
@@ -2862,31 +3072,24 @@ namespace DshTaskProgress
             }
         }
 
-        private static LinearGradientBrush BuildBaseBrush(ThemePalette p)
+        private static SolidColorBrush BuildBaseBrush(ThemePalette p)
         {
-            return Grad3(p.BaseTop, p.BaseMid, p.BaseBottom, new Point(0.05, 0.0), new Point(0.95, 1.0));
+            return Solid(p.BaseTop);
         }
 
-        private static LinearGradientBrush BuildSheenBrush(ThemePalette p)
+        private static SolidColorBrush BuildSheenBrush(ThemePalette p)
         {
-            LinearGradientBrush brush = new LinearGradientBrush();
-            brush.StartPoint = new Point(0.0, 0.0);
-            brush.EndPoint = new Point(0.25, 1.0);
-            brush.GradientStops.Add(new GradientStop(p.SheenTop, 0.0));
-            brush.GradientStops.Add(new GradientStop(p.SheenMid, 0.24));
-            brush.GradientStops.Add(new GradientStop(p.SheenClear, 1.0));
-            brush.Freeze();
-            return brush;
+            return Solid(Colors.Transparent);
         }
 
-        private static LinearGradientBrush BuildRimBrush(ThemePalette p)
+        private static SolidColorBrush BuildRimBrush(ThemePalette p)
         {
-            return Grad3(p.RimTop, p.RimMid, p.RimBottom, new Point(0.0, 0.0), new Point(1.0, 1.0));
+            return Solid(p.RimTop);
         }
 
-        private static LinearGradientBrush BuildMarkerBrush(Color accent)
+        private static SolidColorBrush BuildMarkerBrush(Color accent)
         {
-            return Grad2(Blend(accent, Colors.White, 0.28), accent, new Point(0, 0), new Point(0, 1));
+            return Solid(accent);
         }
 
         private static LinearGradientBrush Grad2(Color from, Color to, Point start, Point end)
